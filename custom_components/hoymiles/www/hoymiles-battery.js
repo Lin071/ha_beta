@@ -2498,11 +2498,18 @@ function _hmBatteryRegister() {
         },
         {
           key: "gridOff",
-          // from behind the head, right, then straight down to its own dot.  The
+          // from its own dot, up, then left, behind the head's right face.  The
           // vertical shares the grid port's x so the two read as one column,
           // with a deliberate gap between them: they are different ports.
-          path: `M${headRight - BURY} ${offY} L${portX} ${offY}`
-            + ` L${portX} ${bottomY - 33}`,
+          //
+          // Written dot first, unit last like the other two branches.  That is
+          // the invariant `into` relies on (see the note on this method), and
+          // this path used to break it: it was written unit first, so the
+          // streak ran *into* the unit while the port was delivering to its
+          // load - a wire whose grey line looks identical either way, which is
+          // why the direction could be wrong without the geometry looking odd.
+          path: `M${portX} ${bottomY - 33} L${portX} ${offY}`
+            + ` L${headRight - BURY} ${offY}`,
           value: d.gridOff,
           // positive: the backup port is feeding its load
           intoWhenPositive: false,
