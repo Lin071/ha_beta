@@ -854,8 +854,11 @@ the device, and refuses to send a table whose mapping it has not established.
 
 1. **Press Read.** Reading is an explicit action: it replaces everything on screen
    with what the device holds, so opening the card never does it behind your back.
-   A configured device answers all seven weekdays; a device with no plan answers
-   `tou plan not configured` once and the card stops there.
+   A configured device answers all seven weekdays; a weekday with no stored day
+   plan answers `tou plan not configured`, which is also what a device with no plan
+   at all says. The card therefore keeps asking every weekday and only concludes
+   "the device holds nothing" when **all seven** refused - one empty weekday is a
+   partial week, not an empty device.
 2. **Edit a day plan.** Pick a `day1`..`day8` tab and use *+ Add segment*.
 
    | Field | Meaning |
@@ -913,7 +916,7 @@ call for different actions:
 | State (next to Read / Send) | What it means | What you can do |
 |---|---|---|
 | `Not read from the device yet` | nothing has been asked yet | *Read*, or start building a schedule |
-| `Device has no plan yet` | the device answered `tou plan not configured` - it really holds no plan | build the schedule and press *Send* |
+| `Device has no plan yet` | all seven weekdays answered `tou plan not configured` - it really holds no plan | build the schedule and press *Send* |
 | `Loaded from the device` | all seven weekdays answered | edit and send |
 
 Editing is what unlocks an overwrite: as soon as a segment is added or changed,

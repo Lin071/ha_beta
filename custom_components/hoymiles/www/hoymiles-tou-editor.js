@@ -1467,6 +1467,7 @@ function _hmTouRegister(litElement) {
       const statusId = this._statusEntity();
       const before = this._hass.states[statusId];
       const beforeUpdate = before ? before.last_updated : null;
+      const beforeReported = before ? before.last_reported : null;
 
       if (this._hasIntegration()) {
         await this._hass.callService("hoymiles", "get_tou_plan", { dev_id: this._dev(), week });
@@ -1484,7 +1485,21 @@ function _hmTouRegister(litElement) {
         state = this._hass.states[statusId];
         if (!state) continue;
         const seen = state.attributes || {};
-        const changed = state.last_updated !== beforeUpdate;
+        /* `last_updated` only moves when the state or the attributes actually
+           change, and a refusal carries no weekday - so the second and every
+           later identical refusal ("tou plan not configured") is
+           indistinguishable from silence by that field alone. That is exactly
+           how a week with two empty weekdays came back as "no reply": the first
+           refusal moved `last_updated`, the next one repeated it byte for byte
+           and was dropped as stale, and the wait ran out.
+
+           `last_reported` is bumped by every write, changed or not, so it tells
+           a repeat apart from silence. Measured on a live unit: two identical
+           answers left `last_updated` at 06:44:02 and moved `last_reported` to
+           06:44:28. Older Home Assistant releases have no such field, hence the
+           guard rather than a bare comparison. */
+        const changed = state.last_updated !== beforeUpdate
+          || (!!state.last_reported && state.last_reported !== beforeReported);
         // The normal answer, tagged with the weekday it belongs to.
         if (seen.week === week) {
           if (changed) { fresh = true; break; }
@@ -1563,10 +1578,14 @@ function _hmTouRegister(litElement) {
       // second means the table is partially unknown and saving it would erase
       // the weekdays that were not read.
       const unknown = [];
-      /* The device answers "no TOU plan configured" for the whole device, not
-         per weekday, so the first refusal is the end of the question: there is
-         nothing to read and all seven weekdays are free. */
-      let noPlan = false;
+      /* "not configured" is the device's answer both for a unit that holds no
+         plan at all and for a single weekday whose day plan is empty - the same
+         words either way. Breaking out of the read on the *first* refusal
+         therefore turned a partly configured week into "nothing to read": the
+         remaining weekdays were never asked, the table came back partial and
+         saving stayed blocked. The verdict is only safe once every weekday has
+         refused, so it is decided after the loop. */
+      let refused = 0;
       let silence = 0;
 
       for (let index = 0; index < WEEK.length; index += 1) {
@@ -1615,13 +1634,7 @@ function _hmTouRegister(litElement) {
              save blocked. */
           const absent = /not\s*(yet\s*)?(config|set)|未配置|未设置/i.test(reason);
           if (!absent) { unknown.push(name); continue; }
-          /* A device with no plan answers this way for all seven weekdays, so
-             there is nothing left to ask: stop here instead of waiting out
-             six more timeouts. */
-          if (!answered) {
-            noPlan = true;
-            break;
-          }
+          refused += 1;
           continue;
         }
         const dayIdx = Number(attrs.day_idx) || 0;
@@ -1629,6 +1642,9 @@ function _hmTouRegister(litElement) {
         if (!dayIdx || !plan.length) {
           this._busyStep(index, `${this._weekLabel(name)}: ${attrs.err_msg
             || this._t("not configured", "未配置")}`);
+          /* A "success" carrying no day plan is the same verdict as a refusal:
+             nothing is stored for this weekday. */
+          refused += 1;
           continue;
         }
         /* The device may point several weekdays at one day plan, or use day8.
@@ -1645,6 +1661,10 @@ function _hmTouRegister(litElement) {
       }
 
       this._weekUnknown = unknown;
+      /* Nothing is stored only when **every** weekday said so and none of them
+         went unanswered: one empty weekday is a partial week, not an empty
+         device. */
+      const noPlan = answered === 0 && refused === WEEK.length && !unknown.length;
       /* Land on today when it has a plan, otherwise on the first weekday that
          does: opening the editor on an empty weekday after a successful read
          would look like the read failed. */
