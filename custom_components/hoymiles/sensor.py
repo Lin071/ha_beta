@@ -668,6 +668,9 @@ class HoymilesSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[dict[str, Any]], Any] | None = None
     attrs_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    # Source key whose receive counter is exposed as the ``rx`` attribute, so a
+    # card can tell a repeated answer from silence (see ``HoymilesCoordinator.rx``).
+    rx_source: str | None = None
     # Hold the last known value across a restart, see HoymilesSensor.
     restore: bool = False
     # Create the entity hidden in the registry.  The ``_5_min`` twins below exist
@@ -1197,18 +1200,21 @@ SENSOR_DESCRIPTIONS: tuple[HoymilesSensorDescription, ...] = (
         name="TOU Plan Status",
         value_fn=_tou_status_value,
         attrs_fn=_tou_attrs(SRC_TOU_STATUS),
+        rx_source=SRC_TOU_STATUS,
     ),
     HoymilesSensorDescription(
         key="tou_day_ack",
         name="TOU Day Plan Ack",
         value_fn=_ack(SRC_TOU_DAY_ACK, TOU_DAY_ACK_STATUS),
         attrs_fn=_tou_attrs(SRC_TOU_DAY_ACK),
+        rx_source=SRC_TOU_DAY_ACK,
     ),
     HoymilesSensorDescription(
         key="tou_week_ack",
         name="TOU Week Plan Ack",
         value_fn=_ack(SRC_TOU_WEEK_ACK, TOU_WEEK_ACK_STATUS),
         attrs_fn=_tou_attrs(SRC_TOU_WEEK_ACK),
+        rx_source=SRC_TOU_WEEK_ACK,
     ),
 )
 
@@ -1374,7 +1380,17 @@ class HoymilesSensor(CoordinatorEntity[HoymilesCoordinator], RestoreEntity, Sens
         if attrs_fn is None:
             return None
         attrs = attrs_fn(self.coordinator.data or {})
-        return attrs or None
+        src = self.entity_description.rx_source
+        if src is None:
+            return attrs or None
+        # Bumped by every payload this source receives, identical or not.  Home
+        # Assistant leaves both the state and the attributes alone when a
+        # message repeats the previous one, so this is the only field that says
+        # "an answer arrived" for a device whose every refusal reads
+        # `tou plan not configured` - the same words, byte for byte.
+        out = dict(attrs or {})
+        out["rx"] = self.coordinator.rx_count(src)
+        return out
 
 
 # ---------------------------------------------------------------------------

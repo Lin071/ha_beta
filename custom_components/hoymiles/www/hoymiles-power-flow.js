@@ -243,6 +243,13 @@ function _hmPowerFlowRegister() {
      dead connector.  The firmware quantises power to 0.1 W, so anything at or
      above 1 W is a real reading rather than sampling noise. */
   const MIN_FLOW = 1;
+  /* W; only the PV2 display uses this floor.  PV2 can be reported directly or
+     recovered from a negative load when Solar2 is present, and both paths must
+     stay at zero until the reading is strictly above 5 W.  Positive load is
+     shown as reported; other branches keep MIN_FLOW=1 so a real ~2 W smart-plug
+     standby still shows up.  Keeping the noisy PV2 floor out of the data/signature
+     also avoids the 0.0 ↔ 0.4 W wiggle rebuilding the diagram every second. */
+  const PV2_FLOOR_W = 5;
   /* How far the load has to read *below* zero before `grid_mode: auto`
      accepts it as proof that there is no meter.  A metered system keeps the
      load at or above zero, so this only has to clear rounding and sensor
@@ -854,6 +861,40 @@ function _hmPowerFlowRegister() {
   }
 
   /**
+   * The part of an entity id after `devId`'s slug, or `null` when the id is not
+   * this device's.
+   *
+   * Not a prefix test: assigning the device to an area and accepting Home
+   * Assistant's "update entity IDs" prompt renames every entity of the device
+   * and puts the area in front of the object id
+   * (`sensor.msa_…_system_grid_power` -> `sensor.ke_ting_msa_…_system_grid_power`),
+   * so the ids no longer share one prefix.  The slug is matched on `_`
+   * boundaries, which keeps a neighbouring unit that shares the numeric SN
+   * under another prefix out.
+   */
+  function ownTail(entityId, devId, domain) {
+    const head = `${domain}.`;
+    if (typeof entityId !== "string" || !entityId.startsWith(head)) return null;
+    const objectId = entityId.slice(head.length);
+    const dev = slug(devId);
+    if (!dev) return null;
+    for (let from = 0; from <= objectId.length - dev.length;) {
+      const at = objectId.indexOf(dev, from);
+      if (at < 0) return null;
+      const end = at + dev.length;
+      const startsAtBoundary = at === 0 || objectId[at - 1] === "_";
+      const endsAtBoundary = end === objectId.length || objectId[end] === "_";
+      if (startsAtBoundary && endsAtBoundary) return objectId.slice(end);
+      from = at + 1;
+    }
+    return null;
+  }
+
+  function normTail(tail) {
+    return norm(String(tail == null ? "" : tail).replace(/_\d+$/, ""));
+  }
+
+  /**
    * Entity id suffixes that name the same reading under two spellings.
    *
    * The protocol field is `bat_p` (§43/§44) and this package publishes it as
@@ -891,6 +932,12 @@ function _hmPowerFlowRegister() {
     const abs = Math.abs(num(value));
     const text = abs >= 100 ? abs.toFixed(0) : abs.toFixed(1);
     return `${group(text)} W`;
+  }
+
+  /** PV2 drift at or below the display floor reads as zero. */
+  function visiblePv2(value) {
+    if (value === null || value === undefined) return value;
+    return Math.abs(num(value)) > PV2_FLOOR_W ? value : 0;
   }
 
   /**
@@ -1318,15 +1365,17 @@ function _hmPowerFlowRegister() {
       if (!hass || !hass.states) return null;
 
       const dev = slug(this._dev());
-      const own = `${domain}.${dev}`;
       const cached = this._cache.get(cacheKey);
       if (cached && hass.states[cached]) {
         /* Never let a match on a **neighbouring** prefix stick: the same numeric
            SN can appear under two prefixes (a stale duplicate discovery payload
            beside the live one), and this card may render before the live one
-           arrives. */
-        if (cached.startsWith(own)
-          || !Object.keys(hass.states).some((id) => id.startsWith(own))) {
+           arrives.
+           `ownTail` rather than a prefix test: after an area rename this device's
+           entities no longer share one prefix, and a prefix test would treat the
+           right answer as foreign on every render. */
+        if (ownTail(cached, this._dev(), domain) !== null
+          || !Object.keys(hass.states).some((id) => ownTail(id, this._dev(), domain) !== null)) {
           return cached;
         }
         this._cache.delete(cacheKey);
@@ -1336,17 +1385,24 @@ function _hmPowerFlowRegister() {
       let found = hass.states[conventional] ? conventional : null;
 
       if (!found) {
-        // Normalized exact match on the part after `<domain>.<dev>_`.  Using
-        // the normalized tail (instead of a plain suffix test) keeps `soc`
-        // from matching `system_soc` and still accepts `pack_1_soc` for
-        // `pack1_soc`.
-        const prefix = `${domain}.${dev}`;
+        // Normalized exact match on the tail after the device slug.  Using the
+        // normalized tail (instead of a plain suffix test) keeps `soc` from
+        // matching `system_soc` and still accepts `pack_1_soc` for `pack1_soc`.
+        // A `_2` Home Assistant appended matches too, but only after every exact
+        // tail has been considered.
         const wanted = norm(suffix);
+        let exact = null;
+        let numbered = null;
         for (const entityId of Object.keys(hass.states)) {
-          if (!entityId.startsWith(prefix)) continue;
-          if (norm(entityId.slice(prefix.length + 1)) !== wanted) continue;
-          if (!found || entityId.length < found.length) found = entityId;
+          const tail = ownTail(entityId, this._dev(), domain);
+          if (tail === null) continue;
+          if (norm(tail) === wanted) {
+            if (!exact || entityId.length < exact.length) exact = entityId;
+          } else if (normTail(tail) === wanted) {
+            if (!numbered || entityId.length < numbered.length) numbered = entityId;
+          }
         }
+        found = exact || numbered;
       }
 
       if (!found && hass.entities) {
@@ -1374,7 +1430,10 @@ function _hmPowerFlowRegister() {
         const device = norm(dev);
         for (const entityId of Object.keys(hass.states)) {
           if (!entityId.startsWith(`${domain}.`)) continue;
-          const tail = norm(entityId.slice(domain.length + 1));
+          /* A `_2` appended by Home Assistant (the id it wanted was taken) is
+             its artefact, not part of the reading's name; the 1-2 digit bound
+             keeps a serial from being eaten. */
+          const tail = norm(entityId.replace(/_\d{1,2}$/, "").slice(domain.length + 1));
           if (!tail.endsWith(device + wanted)) continue;
           if (!found || entityId.length < found.length) found = entityId;
         }
@@ -1413,10 +1472,11 @@ function _hmPowerFlowRegister() {
     _data() {
       // Four of the five branches the schematic draws come from the 1 s
       // `quick/state` payload, i.e. the `system_*` entities the integration
-      // creates: pv2 = sys_pv2_p, grid = sys_grid_p, lamp = sys_load_p +
-      // sys_eps_p, smart plug = sys_sp_p. `null` means the field is absent (a
-      // slave unit does not carry the system level values) and that node is
-      // left out.
+      // creates: pv2 = sys_pv2_p (recovered from a negative load when the
+      // firmware does not report it - see below), grid = sys_grid_p,
+      // lamp = sys_load_p + sys_eps_p, smart plug = sys_sp_p. `null` means the
+      // field is absent (a slave unit does not carry the system level values)
+      // and that node is left out.
       //
       // **PV1 is a sum, not a single field.**  PV can enter the system in two
       // places: on the units' PV ports (`sys_pv_p`, which the firmware builds
@@ -1437,7 +1497,7 @@ function _hmPowerFlowRegister() {
       const epsPv = this._read("system_eps_input_power", 0);
       const pvBase = this._read("system_pv_power", null);
       const pv = pvBase === null ? null : Math.max(0, pvBase + epsPv);
-      const pv2 = this._read("system_pv2_power", null);
+
       const grid = this._read("system_grid_power", null);
       // The house load is measured on **two** AC ports and the device only puts
       // one of them in `sys_load_p`.  Firmware (`GetGroupSecDataSys`):
@@ -1462,6 +1522,50 @@ function _hmPowerFlowRegister() {
       // (`has_pv2` / `has_plug`), which the integration mirrors onto the
       // energy flow sensor's attributes.
       const flags = this._flags();
+
+      // PV2 needs **two** fields, not one.  `sys_pv2_p` is what the firmware
+      // says the micro inverter is producing, but on a unit whose PV2 feeds in
+      // on the AC side the reading is sometimes missing altogether (0, or no
+      // entity at all) and the generation shows up somewhere else: it is netted
+      // out of the house load, which then goes **negative** by exactly the
+      // amount the house did not consume.
+      //
+      //     sys_load_p = consumption - pv2_production
+      //
+      // A negative load therefore proves a PV2 is producing, and its magnitude
+      // is the missing reading.  That is how a unit with `sys_pv2_p = 0` and
+      // `sys_load_p = -500` draws a 500 W Solar2 node instead of dropping the
+      // branch while the money meter shows an export.
+      //
+      // ⚠️ Only on a **metered** system.  Without a meter `sys_load_p` is not a
+      // house measurement at all: it collapses to the on-grid port
+      // (`grid + plug + pv2 - sp`) and goes negative by itself whenever the unit
+      // charges from the house, so reading it as PV2 would invent a solar node
+      // equal to the charging power.  `_hasMeter` is the card's own verdict -
+      // the device's `has_meter` flag where it reports one, `grid_mode` where
+      // the user pinned the layout, and the negative-load heuristic otherwise -
+      // so this recovery appears exactly where a meter branch is drawn.
+      //
+      // `sys_load_p` is read on its own here, *before* the off-grid output is
+      // added back: `load` is the house node and carries `sys_eps_p`, but this
+      // rule is about the raw field the firmware wrote, and mixing the two would
+      // make an EPS load look like PV2 production.
+      const rawPv2 = this._read("system_pv2_power", null);
+      const rawLoad = this._read("system_load_power", null);
+      let pv2 = rawPv2;
+      if (rawLoad !== null && rawLoad < -PV2_FLOOR_W
+        && this._hasMeter({ hasMeter: flags.meter, load })) {
+        // Negative load: the house produced more than it used, and the excess
+        // is PV2.  When the firmware *also* reports the production, the load is
+        // already net of it (`load + pv2` restores the gross figure); when it
+        // reports nothing, the magnitude alone is the answer.  Readings at or
+        // above -PV2_FLOOR_W are treated as zero drift and never create PV2.
+        pv2 = Math.max(0, -rawLoad + (rawPv2 === null ? 0 : rawPv2));
+      }
+      // Clamped at 0: a source that points backwards is not a thing, and a
+      // negative value would also satisfy the `Math.abs(...) >= MIN_FLOW` test
+      // that decides whether the node is drawn.
+      pv2 = pv2 === null ? null : Math.max(0, pv2);
 
       // Battery is the one node without a `sys_` counterpart at the system
       // level, so it keeps the usual system → device fallback.
@@ -1490,15 +1594,17 @@ function _hmPowerFlowRegister() {
       const declared = Math.round(this._read("pack_count", 0));
       packs = Math.max(1, Math.min(declared > 0 ? declared : packs, STACK_MAX_PACKS));
 
+      const shownPv2 = visiblePv2(pv2);
+
       return {
-        pv, pv2, grid, load, smartPlug, battery, soc,
+        pv, pv2: shownPv2, grid, load, smartPlug, battery, soc,
         status: status.toLowerCase(), packs,
         hasMeter: flags.meter, hasPv2: flags.pv2, hasPlug: flags.plug,
         /* Whether the optional branch is drawn at all.  The device's own flag
            answers that; a device that never reports one (older firmware) is
            judged on evidence instead, so an uninstalled PV2 / smart plug can
            no longer sit in the drawing as a permanent 0 W node. */
-        showPv2: this._optional(flags.pv2, pv2,
+        showPv2: this._optional(flags.pv2, shownPv2,
           this._read("system_pv2_energy_today", 0), "_pfSeenPv2"),
         showPlug: this._optional(flags.plug, smartPlug, 0, "_pfSeenPlug"),
       };

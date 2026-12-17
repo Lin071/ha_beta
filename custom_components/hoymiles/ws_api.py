@@ -37,9 +37,13 @@ def async_register(hass: HomeAssistant) -> None:
         return
     websocket_api.async_register_command(hass, ws_sankey_history)
     websocket_api.async_register_command(hass, ws_device_info)
+    websocket_api.async_register_command(hass, ws_ems_mode_status)
     websocket_api.async_register_command(hass, ws_virtual_meter_info)
     websocket_api.async_register_command(hass, ws_virtual_meter_rotate)
     domain_data[WS_REGISTERED] = True
+    from .diag_ws import async_register as async_register_diag_ws  # noqa: PLC0415
+
+    async_register_diag_ws(hass)
 
 
 @callback
@@ -56,6 +60,19 @@ def _coordinator(hass: HomeAssistant, dev_id: str) -> HoymilesCoordinator | None
             continue
         coordinator = value.get("coordinator")
         if isinstance(coordinator, HoymilesCoordinator):
+            return coordinator
+    return None
+
+
+def _any_coordinator(hass: HomeAssistant, dev_id: str) -> Any | None:
+    """Find either family's coordinator (storage or inverter)."""
+    for value in hass.data.get(DOMAIN, {}).values():
+        if not isinstance(value, dict):
+            continue
+        if value.get("dev_id") != dev_id:
+            continue
+        coordinator = value.get("coordinator")
+        if coordinator is not None:
             return coordinator
     return None
 
@@ -166,8 +183,51 @@ def ws_device_info(
         # configs are still on the broker after the unit moved to plain MQTT.
         "caps": sorted(patcher.card_capabilities) if patcher is not None else [],
         "caps_epoch": patcher.capability_epoch if patcher is not None else 0,
+        "caps_profile": patcher.profile_epoch if patcher is not None else 0,
         "caps_ready": patcher.capability_ready if patcher is not None else False,
     })
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "hoymiles/ems_mode/status",
+    vol.Required("dev_id"): str,
+})
+@callback
+def ws_ems_mode_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return the in-flight / last EMS mode command transaction (V0.6.9 §9).
+
+    The card polls this while it waits for ``ems_mode/ack``: pending, ok,
+    error (with the device's ``status`` / ``err_msg``) or timeout.  The
+    confirmed mode only moves on status 0, so a failure leaves the old mode.
+    """
+    coordinator = _coordinator(hass, msg["dev_id"])
+    if coordinator is None:
+        # HiFlow / HiFlow Pro run their own coordinator class; the status
+        # command is shared by both families (V0.6.9 §9).
+        coordinator = _any_coordinator(hass, msg["dev_id"])
+    if coordinator is None or not hasattr(coordinator, "ems_mode_tx"):
+        connection.send_result(msg["id"], {
+            "dev_id": msg["dev_id"],
+            "known": False,
+            "seq": 0,
+            "state": "idle",
+            "ok": False,
+            "mode": None,
+            "previous": None,
+            "status": None,
+            "err_msg": None,
+        })
+        return
+    result = {"dev_id": msg["dev_id"], "known": True}
+    result.update(coordinator.ems_mode_tx)
+    result["ems_mode"] = getattr(coordinator, "ems_mode_current", None)
+    if result["ems_mode"] is None:
+        result["ems_mode"] = getattr(coordinator, "ems_mode", None)
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command({

@@ -417,11 +417,25 @@ class HoymilesOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         if user_input is not None:
-            await mqtt_util.async_publish(
-                self.hass,
-                mqtt_util.topic(T_EMS_MODE_CMD, self._dev_id),
-                str(user_input["mode"]),
-            )
+            mode = str(user_input["mode"])
+            coordinator = None
+            for value in self.hass.data.get(DOMAIN, {}).values():
+                if isinstance(value, dict) and value.get("dev_id") == self._dev_id:
+                    coordinator = value.get("coordinator")
+                    break
+            future = None
+            if coordinator is not None and hasattr(coordinator, "note_ems_mode_command"):
+                future = coordinator.note_ems_mode_command(mode, source="options")
+            try:
+                await mqtt_util.async_publish(
+                    self.hass,
+                    mqtt_util.topic(T_EMS_MODE_CMD, self._dev_id),
+                    mode,
+                )
+            except Exception:
+                if coordinator is not None and future is not None:
+                    coordinator.abort_ems_mode_command(future)
+                raise
             return self.async_create_entry(title="", data={})
 
         return self.async_show_form(

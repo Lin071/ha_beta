@@ -42,8 +42,10 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import secrets
 from typing import Any
+from urllib.parse import parse_qs
 
 from aiohttp import web
 
@@ -84,6 +86,16 @@ POWER_FIELDS = ("power", "value", "meter", "p")
 # because a controller that fills in a meter reading is reading our protocol.
 ENERGY_FIELDS = ("eng_out", "eng_in")
 
+# Same message for every unreadable body, and it names the reason: the writers of
+# this endpoint are shell scripts, and "must be JSON" alone sends a Windows user
+# back to the same command that just failed.
+_BODY_ERROR = (
+    "body must be one JSON object such as {\"power\": -800}, a bare number, or a "
+    "form such as power=-800. Windows PowerShell strips the inner double quotes "
+    "of a JSON body and cmd.exe splits it at the first space, so there use the "
+    "query string (?key=<key>&power=-800) or power=-800 instead."
+)
+
 
 def _find_coordinator(hass: HomeAssistant, dev_id: str) -> Any | None:
     """Return the loaded coordinator for a device id, if there is one."""
@@ -95,6 +107,67 @@ def _find_coordinator(hass: HomeAssistant, dev_id: str) -> Any | None:
 
 def _json_response(payload: dict[str, Any], status: int = 200) -> web.Response:
     return web.json_response(payload, status=status, dumps=lambda obj: json.dumps(obj, ensure_ascii=False))
+
+
+# JSON whose keys lost their quotes: `{power: -800}`.  Windows PowerShell drops
+# the inner double quotes when it hands an argument to a native command, so that
+# is exactly what the documented example arrives as there.
+_BARE_KEY = re.compile(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)")
+
+
+def _parse_body_object(text: str) -> dict[str, Any] | None:
+    """Read a write body, tolerating the shell that carried it.
+
+    The wire format is one JSON object, but whoever wires up the meter sends it
+    from whatever script they already have, and two of the three common Windows
+    shells damage a JSON body on the way out:
+
+    * ``{"power": -800}`` - JSON, the documented form; works in sh/bash.
+    * ``'{"power": -800}'`` - the single quotes survived as literal text,
+      because ``cmd.exe`` passes them through instead of using them.
+    * ``{power: -800}`` - the inner double quotes were stripped by PowerShell.
+    * ``power=-800&eng_out=12345`` - form encoding; the only body that needs no
+      quoting anywhere, so it is the one the card hands out for Windows.
+    * ``1200`` - a bare number, what ``curl --data 1200`` sends.
+
+    Returns ``None`` when nothing in the body looks like a value, so the caller
+    can answer 400 with the accepted range instead of a parse error.
+    """
+    text = text.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    if not text:
+        return None
+
+    def _from_json(candidate: str) -> dict[str, Any] | None:
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
+            return {"power": parsed}
+        return None
+
+    direct = _from_json(text)
+    if direct is not None:
+        return direct
+
+    try:
+        return {"power": float(text)}
+    except ValueError:
+        pass
+
+    if "=" in text and "{" not in text:
+        form = parse_qs(text, keep_blank_values=False)
+        if form:
+            return {name: values[-1] for name, values in form.items() if values}
+
+    repaired = _BARE_KEY.sub(r'\1"\2"\3', text)
+    if repaired != text:
+        return _from_json(repaired)
+    return None
 
 
 class VirtualMeterKeys:
@@ -282,23 +355,11 @@ class HoymilesVirtualMeterView(HomeAssistantView):
         body: dict[str, Any] = {}
         raw_body = await request.text()
         if raw_body.strip():
-            try:
-                parsed = json.loads(raw_body)
-            except json.JSONDecodeError:
-                # A bare number in the body is what `curl --data 1200` sends, and
-                # it is unambiguous - accept it instead of demanding JSON.
-                try:
-                    parsed = {"power": float(raw_body.strip())}
-                except ValueError:
-                    return _json_response(
-                        {**self._help(), "error": "body must be JSON or a bare number"},
-                        status=400,
-                    )
-            if isinstance(parsed, (int, float)):
-                parsed = {"power": parsed}
-            if not isinstance(parsed, dict):
+            parsed = _parse_body_object(raw_body)
+            if parsed is None:
                 return _json_response(
-                    {**self._help(), "error": "body must be a JSON object"}, status=400
+                    {**self._help(), "error": _BODY_ERROR},
+                    status=400,
                 )
             body = parsed
 
@@ -480,6 +541,16 @@ async def async_key_info(hass: HomeAssistant, dev_id: str) -> dict[str, Any]:
             f"-H 'Content-Type: application/json' "
             f"-H '{KEY_HEADER}: {key}' "
             '-d \'{"power": -800, "eng_out": 12345, "eng_in": 54321}\''
+        ),
+        # The same call with no quotes to mangle: the fields travel in the query
+        # string, which every shell passes through untouched.  Windows users need
+        # this one - PowerShell strips the inner double quotes of a JSON body and
+        # cmd.exe splits the argument at the first space, so the line above
+        # reaches the endpoint as invalid JSON (or not at all).  The trade-off is
+        # that the key ends up in the URL, which is why it is offered second.
+        "example_query": (
+            f'curl -X POST "{base or ""}{URL_PATH}?key={key}'
+            '&power=-800&eng_out=12345&eng_in=54321"'
         ),
         "interval_default_s": POWER_CTRL_REPEAT_DEFAULT_S,
         "rx": rx,

@@ -53,6 +53,10 @@ class PowerRepeat:
     interval: int
     last_sent: datetime
     cancel: Callable[[], None] | None = None
+    # EMS mode that was in force when this lease was armed.  The job only keeps
+    # publishing while the unit still reports that mode (and still announces
+    # it in the current profile).
+    mode: str | None = None
 
 
 class PowerRepeatManager:
@@ -88,12 +92,18 @@ class PowerRepeatManager:
             "interval": item.interval,
             "next_in": max(0, int(remaining + 0.999)),
             "last_sent": item.last_sent.isoformat(),
+            "mode": item.mode,
         }
 
     # ------------------------------------------------------------------ write
 
-    async def async_start(self, dev_id: str, value: int, interval: int) -> None:
+    async def async_start(
+        self, dev_id: str, value: int, interval: int, mode: str | None = None
+    ) -> None:
         """Start (or restart) the repeat, publishing ``value`` once right away."""
+        previous = self._items.get(dev_id)
+        if mode is None and previous is not None:
+            mode = previous.mode
         await self.async_stop(dev_id)
 
         item = PowerRepeat(
@@ -101,6 +111,7 @@ class PowerRepeatManager:
             value=value,
             interval=interval,
             last_sent=dt_util.utcnow(),
+            mode=mode,
         )
         self._items[dev_id] = item
 
@@ -144,6 +155,19 @@ class PowerRepeatManager:
         # a superseded value would fight the job that replaced it.
         if self._items.get(item.dev_id) is not item:
             return
+        verdict = lease_mode_verdict(self.hass, item.dev_id, item.mode)
+        if verdict == "wait":
+            # The device is republishing its profile after attributes; do not
+            # publish into an unknown profile and do not throw the lease away.
+            return
+        if verdict != "allow":
+            _LOGGER.info(
+                "power_ctrl repeat for %s stopped: mode %s is no longer in force",
+                item.dev_id,
+                item.mode,
+            )
+            await self.async_stop(item.dev_id)
+            return
         await self._async_publish(item)
 
     async def _async_publish(self, item: PowerRepeat) -> None:
@@ -152,6 +176,7 @@ class PowerRepeatManager:
                 self.hass,
                 mqtt_util.topic(T_POWER_CTRL_SET, item.dev_id),
                 str(item.value),
+                source="repeat:power_ctrl",
             )
         except Exception:  # noqa: BLE001 - a failed tick must not kill the job
             # Keep the job alive: the next tick retries. `last_sent` is left
@@ -165,6 +190,66 @@ class PowerRepeatManager:
             )
             return
         item.last_sent = dt_util.utcnow()
+
+
+def _device_entry(hass: HomeAssistant, dev_id: str) -> dict[str, Any] | None:
+    """The integration's per-device data entry, when the entry is loaded."""
+    domain_data = hass.data.get(DOMAIN, {})
+    if not isinstance(domain_data, dict):
+        return None
+    for entry in domain_data.values():
+        if isinstance(entry, dict) and entry.get("dev_id") == dev_id:
+            return entry
+    return None
+
+
+def lease_mode_verdict(
+    hass: HomeAssistant, dev_id: str, mode: str | None
+) -> str:
+    """Decide whether a lease armed in ``mode`` may publish right now.
+
+    The job records the EMS mode that was in force when it was armed.  It may
+    keep publishing only while:
+
+    * the unit's newest ``ems_mode/config`` for the current profile still
+      announces that mode, and
+    * the mode the unit is currently known to run is still that mode.
+
+    Returns ``"allow"``, ``"wait"`` or ``"deny"``.  ``"wait"`` is the short
+    window right after a live ``attributes`` message while the new profile is
+    still being republished: skipping one tick is safer than publishing into a
+    profile whose modes are not known yet, and does not destroy the lease that
+    the rebuilt profile is about to confirm.  Everything else fails closed.
+    Nothing here names a specific mode or lease kind: a new lease topic or a
+    new EMS mode is covered as soon as its job records its mode.
+    """
+    if not mode:
+        return "deny"
+    entry = _device_entry(hass, dev_id)
+    if entry is None:
+        return "deny"
+    patcher = entry.get("patcher")
+    if patcher is None:
+        return "deny"
+    announced = getattr(patcher, "ems_modes_announced", None)
+    if announced is None:
+        return "wait"
+    if mode not in announced:
+        return "deny"
+    coordinator = entry.get("coordinator")
+    if coordinator is None:
+        return "deny"
+    current = getattr(coordinator, "ems_mode_current", None)
+    if current is None:
+        return "wait"
+    if current != mode:
+        return "deny"
+    return "allow"
+
+
+def lease_mode_allowed(hass: HomeAssistant, dev_id: str, mode: str | None) -> bool:
+    """True only when :func:`lease_mode_verdict` allows publishing now."""
+    return lease_mode_verdict(hass, dev_id, mode) == "allow"
 
 
 def get_manager(hass: HomeAssistant) -> PowerRepeatManager:
@@ -205,6 +290,8 @@ class TopicRepeat:
     interval: int
     last_sent: datetime | None = None
     cancel: Callable[[], None] | None = None
+    # The EMS mode that was in force when this lease was armed.
+    mode: str | None = None
 
 
 class TopicRepeatManager:
@@ -236,6 +323,7 @@ class TopicRepeatManager:
             "interval": item.interval,
             "next_in": next_in,
             "last_sent": item.last_sent.isoformat() if item.last_sent else None,
+            "mode": item.mode,
         }
 
     # ------------------------------------------------------------------ write
@@ -247,6 +335,7 @@ class TopicRepeatManager:
         topic: str,
         fields: Any,
         interval: int,
+        mode: str | None = None,
     ) -> dict[str, Any]:
         """Arm (or re-arm) the repeat and publish the merged payload once now.
 
@@ -255,6 +344,8 @@ class TopicRepeatManager:
         repeat still carries the complete object.
         """
         item = self._items.get((dev_id, kind))
+        if mode is None and item is not None:
+            mode = item.mode
         if item is not None and item.topic == topic and isinstance(item.payload, dict) \
                 and isinstance(fields, dict):
             payload: Any = {**item.payload, **fields}
@@ -268,6 +359,7 @@ class TopicRepeatManager:
             topic=topic,
             payload=payload,
             interval=interval,
+            mode=mode,
         )
         self._items[(dev_id, kind)] = job
 
@@ -304,10 +396,26 @@ class TopicRepeatManager:
         for (dev_id, kind) in list(self._items):
             await self.async_stop(dev_id, kind)
 
+    def kinds_for(self, dev_id: str) -> list[str]:
+        """Kinds currently armed for one device."""
+        return [kind for (d, kind) in self._items if d == dev_id]
+
     # ---------------------------------------------------------------- private
 
     async def _async_tick(self, item: TopicRepeat) -> None:
         if self._items.get((item.dev_id, item.kind)) is not item:
+            return
+        verdict = lease_mode_verdict(self.hass, item.dev_id, item.mode)
+        if verdict == "wait":
+            return
+        if verdict != "allow":
+            _LOGGER.info(
+                "%s repeat for %s stopped: mode %s is no longer in force",
+                item.kind,
+                item.dev_id,
+                item.mode,
+            )
+            await self.async_stop(item.dev_id, item.kind)
             return
         await self._async_publish(item)
 
@@ -315,7 +423,9 @@ class TopicRepeatManager:
         payload = item.payload
         text = json.dumps(payload) if isinstance(payload, dict) else str(payload)
         try:
-            await mqtt_util.async_publish(self.hass, item.topic, text)
+            await mqtt_util.async_publish(
+                self.hass, item.topic, text, source=f"repeat:{item.kind}"
+            )
         except Exception:  # noqa: BLE001 - a failed tick must not kill the job
             _LOGGER.warning(
                 "Could not publish %s for %s", item.kind, item.dev_id, exc_info=True

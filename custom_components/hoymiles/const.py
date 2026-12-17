@@ -37,6 +37,7 @@ T_DEVICE_STATE: Final = "homeassistant/sensor/{dev_id}/device/state"
 T_SYSTEM_STATE: Final = "homeassistant/sensor/{dev_id}/system/state"
 
 T_EMS_MODE_CMD: Final = "homeassistant/select/{dev_id}/ems_mode/command"
+T_EMS_MODE_ACK: Final = "homeassistant/select/{dev_id}/ems_mode/ack"
 T_SWITCH_SET: Final = "homeassistant/switch/{dev_id}/set"
 T_REBOOT: Final = "homeassistant/button/{dev_id}/reboot/trigger"
 T_POWER_CTRL_SET: Final = "homeassistant/number/{dev_id}/power_ctrl/set"
@@ -515,6 +516,7 @@ ROLE_SCOPE_LABEL: Final = {
     # The scope is kept because `discovery_override` and the coordinator still
     # understand it, but nothing is gated on it.
     ROLE_MASTER_ONLY: "仅主机",
+    ROLE_SINGLE: "单机",
 }
 
 # ---------------------------------------------------------------------------
@@ -609,6 +611,12 @@ AVAILABILITY_STARTUP_GRACE_SECONDS: Final = 120
 # carry the previous mode (the topic is only pushed every 5 minutes).  Such
 # reports are ignored for this long so the select does not flip back.
 EMS_MODE_ECHO_GUARD_SECONDS: Final = 30
+
+# Protocol V0.6.9 §9: the device answers every EMS mode command on
+# ``ems_mode/ack`` (status 0 = accepted).  A command is only committed when the
+# acknowledgement arrives; no answer within this window is treated as failure
+# and the previously confirmed mode stays in force.
+EMS_MODE_ACK_TIMEOUT_SECONDS: Final = 10
 
 # A source is alive while its last message is younger than its window.
 # Event driven topics (TOU ack/status, alarms, the state event) are excluded on

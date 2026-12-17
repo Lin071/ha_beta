@@ -1263,9 +1263,12 @@ function _hmHistoryRegister(litElement) {
     _periods() {
       if (this._range === "month") return ["hour"];
       if (this._range === "year") return ["day"];
-      // A day is best rendered from 5 minute statistics, but those are only
-      // retained for `purge_keep_days` (10 days by default), so fall back to
-      // hourly buckets when the finer query came back empty.
+      // A day is best rendered from 5 minute statistics.  Both periods are
+      // queried and each series then picks the finest one that actually holds
+      // its own data (see `_fetch`): 5 minute rows are only retained for
+      // `purge_keep_days` (10 days by default), and an entity created a few
+      // minutes ago has a handful of them at most, while the hourly bucket only
+      // exists once the hour has closed.
       return ["5minute", "hour"];
     }
 
@@ -1455,8 +1458,24 @@ function _hmHistoryRegister(litElement) {
       this._error = null;
 
       try {
-        let rows = null;
-        let period = periods[0];
+        /* Query every period rather than stopping at the first one that looks
+           "full enough", then let each series take the finest period that holds
+           its own data.  One card mixes entities of very different ages: the
+           grid meters may have months of history, while the PV port twins were
+           created by an upgrade ten minutes ago.
+
+           The old loop picked a period for the whole card and gave up on the
+           fine one whenever *some* series had few rows (`count > 6`), so a
+           freshly created entity dragged every curve down to the hourly bucket -
+           which for a new entity is empty (an hour is only compiled once it has
+           closed), and the whole chart came back blank.  The same thing happened
+           to every chart in the first ~35 minutes of each day, when the 5 minute
+           bucket has not filled up yet.
+
+           `_build` merges all series onto one timestamp set and forward fills,
+           so mixing periods inside a chart is safe: a coarse series simply
+           contributes its own (sparser) buckets to the same axis. */
+        const results = {};
         for (const candidate of periods) {
           const result = await this._hass.callWS({
             type: "recorder/statistics_during_period",
@@ -1467,13 +1486,33 @@ function _hmHistoryRegister(litElement) {
             types: ["mean"],
           });
           if (token !== this._token) return; // a newer request won
-          period = candidate;
-          rows = result;
-          const counts = ids.map((id) => (Array.isArray(rows && rows[id]) ? rows[id].length : 0));
-          if (counts.some((count) => count > 6)) break;
+          results[candidate] = result || {};
         }
 
-        this._data = this._panes.map((pane) => this._build(rows || {}, period, pane));
+        /* A series has "data" when at least one of its entities has a row with a
+           real `mean`.  The recorder returns rows with a null mean for buckets
+           where nothing was recorded, so the row count alone proves nothing. */
+        const anyRows = (result, ids_) => !!(result && ids_.some((id) =>
+          Array.isArray(result[id]) && result[id].some((row) => numOrNull(row.mean) != null)));
+        const chosen = new Map();
+        const state = {
+          results,
+          /* The finest period a given series has data in; the finest period
+             overall when it has none, so the "no statistics" path still knows
+             what was attempted.  Cached because `_build` asks per entity, often
+             for the same entity in several panes. */
+          pick: (seriesIds) => {
+            const key = seriesIds.join("|");
+            let hit = chosen.get(key);
+            if (hit === undefined) {
+              hit = periods.find((p) => anyRows(results[p], seriesIds)) || periods[periods.length - 1];
+              chosen.set(key, hit);
+            }
+            return hit;
+          },
+        };
+
+        this._data = this._panes.map((pane) => this._build(state, pane));
       } catch (err) {
         if (token !== this._token) return;
         this._data = null;
@@ -1651,8 +1690,14 @@ function _hmHistoryRegister(litElement) {
         .join("");
     }
 
-    /** Align every series on one time grid and compute the stacked layers. */
-    _build(result, period, pane) {
+    /** Align every series on one time grid and compute the stacked layers.
+     *
+     * `state` carries the statistics of every period plus `pick()`, which answers
+     * the finest period a given series has data in.  Choosing per series (not
+     * per card) is what lets a month-old grid meter and a ten-minute-old PV twin
+     * share one chart; see `_fetch`.
+     */
+    _build(state, pane) {
       const all = pane.series;
       const limit = this._countLimit(pane);
 
@@ -1700,7 +1745,7 @@ function _hmHistoryRegister(litElement) {
            re-configured. */
         if (absent.has(i)) return;
         const hasData = this._seriesIds(s).some((id) => {
-          const rows = result[id];
+          const rows = (state.results[state.pick([id])] || {})[id];
           return Array.isArray(rows) && rows.some((row) => numOrNull(row.mean) != null);
         });
         if (skipEmpty && !hasData) return;
@@ -1720,10 +1765,16 @@ function _hmHistoryRegister(litElement) {
 
       const timeSet = new Set();
       /* One map per component: a single entity curve has one, a summed curve
-         has one per branch, added together below. */
+         has one per branch, added together below.  Each entity reads the finest
+         period it has data in, so a branch that only exists since this afternoon
+         still contributes its 5 minute buckets while its neighbours use hourly
+         ones - both land on the same time axis, which `_build` then forward fills. */
+      let period = null;
       const bySeries = series.map((s) => this._seriesIds(s).map((id) => {
+        const own = state.pick([id]);
+        if (!period) period = own;
         const map = new Map();
-        for (const row of (result[id] || [])) {
+        for (const row of ((state.results[own] || {})[id] || [])) {
           const t = num(row.start);
           map.set(t, row.mean == null ? null : num(row.mean));
           timeSet.add(t);
@@ -1733,7 +1784,11 @@ function _hmHistoryRegister(litElement) {
 
       const times = [...timeSet].sort((a, b) => a - b);
       if (!times.length) {
-        return { times, period, layers: [], max: 1, min: 0, values: [], series, srcIndex: indexMap };
+        return {
+          times,
+          period: period || state.pick([]),
+          layers: [], max: 1, min: 0, values: [], series, srcIndex: indexMap,
+        };
       }
 
       /* Forward fill so a series that started later still has a value.  A

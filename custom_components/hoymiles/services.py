@@ -20,6 +20,8 @@ from homeassistant.helpers import device_registry as dr
 from . import mqtt_util
 from .const import (
     DOMAIN,
+    EMS_MODES,
+    EMS_MODE_ACK_TIMEOUT_SECONDS,
     FINE_GRID_MAX,
     FINE_GRID_MIN,
     METER_CTRL_MAX,
@@ -41,6 +43,7 @@ from .const import (
     PV_POWER_MIN,
     ROLE_MASTER_SINGLE,
     ROLE_MULTIPHASE_MASTER,
+    ROLE_SINGLE,
     T_EMS_MODE_CMD,
     T_FINE_CTRL_SET,
     T_METER_CTRL_SET,
@@ -148,7 +151,7 @@ SCHEMA_GET_TOU_PLAN = vol.Schema(
 SCHEMA_SET_EMS_MODE = vol.Schema(
     {
         **DEVICE_FIELDS,
-        vol.Required("mode"): vol.In(["general", "mqtt_ctrl", "tou_plan"]),
+        vol.Required("mode"): vol.In(EMS_MODES),
     }
 )
 
@@ -390,10 +393,46 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         # a mode the unit will never enter.  This replaces the plain "master or
         # stand-alone" gate: the picker itself stays available to a slave.
         coordinator = _find_coordinator(hass, dev_id)
+        future = None
         if coordinator is not None:
             coordinator.require_ems_mode(mode)
-        await mqtt_util.async_publish(
-            hass, mqtt_util.topic(T_EMS_MODE_CMD, dev_id), mode
+            # Register the command before publishing so a fast ack can never
+            # arrive before the coordinator is waiting for it.
+            future = coordinator.note_ems_mode_command(mode, source="service")
+        try:
+            await mqtt_util.async_publish(
+                hass, mqtt_util.topic(T_EMS_MODE_CMD, dev_id), mode
+            )
+        except Exception:
+            if coordinator is not None and future is not None:
+                coordinator.abort_ems_mode_command(future)
+            raise
+        if future is None:
+            return
+        # V0.6.9 §9: wait for the device's ems_mode/ack.  Success commits the
+        # mode; a rejection keeps the old mode, while a timeout keeps the
+        # requested mode (silence is not treated as a rejection).
+        result = await future
+        if result.get("ok"):
+            return
+        if result.get("timeout"):
+            # No answer is not a rejection: the coordinator already committed
+            # the requested mode (and logged a warning), so keep it and let the
+            # caller continue instead of raising a hard failure.
+            _LOGGER.warning(
+                "EMS mode command %s for %s was not acknowledged within %s s; "
+                "keeping the requested mode",
+                mode,
+                dev_id,
+                EMS_MODE_ACK_TIMEOUT_SECONDS,
+            )
+            return
+        err_msg = str(result.get("err_msg") or "").strip()
+        status = result.get("status")
+        raise HomeAssistantError(
+            f"EMS 模式切换被设备拒绝（status={status}）：{err_msg or '未知错误'}"
+            f" / The device rejected the EMS mode change (status={status}): "
+            f"{err_msg or 'unknown error'}"
         )
 
     async def _handle_set_phase_output_power(call: ServiceCall) -> None:
@@ -434,8 +473,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def _handle_set_power_ctrl(call: ServiceCall) -> None:
         dev_id = _resolve_dev_id(hass, dict(call.data))
         _require_role(hass, dev_id, ROLE_MASTER_SINGLE, "功率控制设定值")
+        coordinator = _find_coordinator(hass, dev_id)
+        mode = getattr(coordinator, "ems_mode_current", None) if coordinator is not None else None
         await get_repeat_manager(hass).async_start(
-            dev_id, int(call.data["value"]), int(call.data["interval"])
+            dev_id, int(call.data["value"]), int(call.data["interval"]), mode=mode
         )
 
     async def _handle_stop_power_ctrl(call: ServiceCall) -> None:
@@ -490,6 +531,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             mqtt_util.topic(T_METER_CTRL_SET, dev_id),
             fields,
             int(data["interval"]),
+            mode=(
+                getattr(coordinator, "ems_mode_current", None)
+                if coordinator is not None
+                else None
+            ),
         )
         if coordinator is not None:
             # This path publishes the object itself (not through the coordinator),
@@ -514,6 +560,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         while the card and automations speak booleans.
         """
         dev_id = _resolve_dev_id(hass, dict(call.data))
+        # §13/§14 are a single-unit feature: do not arm a lease on a master or a
+        # slave even if this service is called from an automation.
+        _require_role(hass, dev_id, ROLE_SINGLE, "精准控制")
         fields: dict[str, Any] = {}
         for given, wire in FINE_CTRL_ALIASES.items():
             if given not in call.data:
@@ -527,12 +576,18 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             raise vol.Invalid(
                 "set_fine_ctrl needs at least one of: " + ", ".join(FINE_CTRL_FIELDS)
             )
+        coordinator = _find_coordinator(hass, dev_id)
         return await get_topic_repeat_manager(hass).async_set(
             dev_id,
             "fine_ctrl",
             mqtt_util.topic(T_FINE_CTRL_SET, dev_id),
             fields,
             int(call.data["interval"]),
+            mode=(
+                getattr(coordinator, "ems_mode_current", None)
+                if coordinator is not None
+                else None
+            ),
         )
 
     async def _handle_stop_fine_ctrl(call: ServiceCall) -> None:

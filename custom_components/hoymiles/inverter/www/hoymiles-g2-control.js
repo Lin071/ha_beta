@@ -209,6 +209,11 @@ function _hmControlRegister() {
 
   const PING_MS = 8000; // how long the "sent" confirmation stays visible
 
+  /* Protocol V0.6.9 §9: mode changes are answered on ems_mode/ack.  An
+   * explicit error status reverts the selection; no answer within this window
+   * is not a rejection and keeps the requested mode. */
+  const EMS_ACK_TIMEOUT_MS = 10000;
+
   /* Power control is a *lease*, not a setting: the firmware remembers the last
    * `power_ctrl` for about a minute and then falls back to `output_power`. A
    * single send therefore produces a burst that matches the requested wattage
@@ -597,6 +602,9 @@ function _hmControlRegister() {
          select's state topic is event driven and never echoes a command, so the
          row has to trust the user's pick (see `_emsMode`). */
       this._emsCommandAt = 0;
+      /* In-flight EMS mode command waiting for ems_mode/ack (V0.6.9 §9). */
+      this._emsPending = null;
+      this._emsAckGen = 0;
       /* MQTT log. The entries live in `_log` (the source of truth) and are
          appended to the DOM by hand - see `_syncLogDom` for why. */
       this._logOpen = false;
@@ -912,6 +920,8 @@ function _hmControlRegister() {
         delete this._optimistic.switch;
         delete this._optimistic.ems_mode;
         this._emsCommandAt = 0;
+        this._emsPending = null;
+        this._emsAckGen += 1;
       }
     }
 
@@ -1522,7 +1532,7 @@ function _hmControlRegister() {
     /* ------------------------------ sending ------------------------------ */
 
     async _publish(topic, payload, label, opts) {
-      if (!this._hass || typeof this._hass.callService !== "function") return;
+      if (!this._hass || typeof this._hass.callService !== "function") return false;
       /* `quiet` suppresses the success toast only. The timer repeats the same
          command every few seconds, and a toast each time would cover the card
          permanently - its progress lives on the row's own sub-line instead. A
@@ -1537,8 +1547,10 @@ function _hmControlRegister() {
           retain: false,
         });
         if (!quiet) this._showToast(`${this._t("Sent", "已下发")} ${label} → ${topic}`);
+        return true;
       } catch (err) {
         this._showToast(`${this._t("Failed", "下发失败")}: ${topic} (${err.message || err})`, true);
+        return false;
       }
     }
 
@@ -1677,20 +1689,120 @@ function _hmControlRegister() {
       };
     }
 
-    _setEmsMode(mode) {
+    async _fetchEmsStatus() {
+      if (!this._hass || typeof this._hass.callWS !== "function") return null;
+      const dev = this._dev();
+      if (!dev) return null;
+      try {
+        return await this._hass.callWS({
+          type: "hoymiles/ems_mode/status",
+          dev_id: dev,
+        });
+      } catch (err) {
+        return null;
+      }
+    }
+
+    async _waitEmsAck(mode, baseSeq, timeoutMs = EMS_ACK_TIMEOUT_MS + 2000) {
+      const started = this._now();
+      while (this._now() - started < timeoutMs) {
+        const status = await this._fetchEmsStatus();
+        if (status) {
+          const seq = Number(status.seq || 0);
+          const state = String(status.state || "");
+          if (seq > baseSeq && status.mode === mode
+            && state !== "pending" && state !== "idle") {
+            if (state === "ok") return { ...status, ok: true };
+            return {
+              ...status,
+              ok: false,
+              timeout: state === "timeout" || Boolean(status.timeout),
+            };
+          }
+        }
+        const remaining = timeoutMs - (this._now() - started);
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
+      }
+      return { ok: false, timeout: true, mode, err_msg: "" };
+    }
+
+    _emsAckErrorText(result) {
+      const status = result && result.status != null ? String(result.status) : "?";
+      const detail = String((result && result.err_msg) || "").trim()
+        || this._t("no error message from device", "设备未提供错误信息");
+      return this._t(
+        `The device rejected the mode change (status ${status}): ${detail}. The previous mode was restored.`,
+        `设备拒绝切换模式（status ${status}）：${detail}。已恢复为原模式。`,
+      );
+    }
+
+    _revertEmsMode(previous) {
+      this._emsPending = null;
+      if (previous) {
+        this._optimistic.ems_mode = previous;
+        this._emsCommandAt = this._now();
+        this._remember({ ems_mode: previous });
+      } else {
+        delete this._optimistic.ems_mode;
+        this._emsCommandAt = 0;
+        this._remember({ ems_mode: "" });
+      }
+      this.requestUpdate();
+    }
+
+    async _setEmsMode(mode) {
+      const previous = this._emsMode() || this._emsDeviceMode() || "";
+      const gen = ++this._emsAckGen;
+      let baseSeq = 0;
+      try {
+        const before = await this._fetchEmsStatus();
+        if (before && Number.isFinite(Number(before.seq))) baseSeq = Number(before.seq);
+      } catch (err) {
+        baseSeq = 0;
+      }
+      if (gen !== this._emsAckGen) return;
       this._optimistic.ems_mode = mode;
       this._emsCommandAt = this._now();
+      this._emsPending = { mode, previous, at: this._now(), gen };
       this._remember({ ems_mode: mode });
       /* Repaint now: the row must show the new selection on the click itself and
          not wait for the next state push to arrive. */
       this.requestUpdate();
-      /* Leaving mqtt_ctrl makes the lease meaningless: the firmware ignores
-         `power_ctrl` in every other mode, so re-sending it would only add
-         broker traffic. The switch reflects that instead of staying on while
-         doing nothing. */
-      if (mode !== "mqtt_ctrl" && this._timerOn) this._setTimer(false);
-      this._publish(this._topic("select/<dev_id>/ems_mode/command"), mode,
+      const sent = await this._publish(this._topic("select/<dev_id>/ems_mode/command"), mode,
         `${this._t("EMS Mode", "EMS 模式")} → ${mode}`);
+      if (gen !== this._emsAckGen) return;
+      if (sent === false) {
+        this._revertEmsMode(previous);
+        return;
+      }
+      const result = await this._waitEmsAck(mode, baseSeq, EMS_ACK_TIMEOUT_MS + 2000);
+      if (gen !== this._emsAckGen) return;
+      if (!result.ok && !result.timeout) {
+        /* Explicit rejection only: restore the confirmed previous mode. */
+        const revertTo = result && result.previous != null
+          ? String(result.previous)
+          : previous;
+        this._revertEmsMode(revertTo);
+        this._showToast(this._emsAckErrorText(result), true);
+        return;
+      }
+      const timedOut = Boolean(result.timeout);
+      this._emsPending = null;
+      /* Success or silence: keep the requested mode.  Leaving mqtt_ctrl now
+         makes the lease meaningless, so the timer is switched off only after
+         the command was accepted (or timed out keeping the new mode). */
+      if (mode !== "mqtt_ctrl" && this._timerOn) this._setTimer(false);
+      this._optimistic.ems_mode = mode;
+      this._emsCommandAt = this._now();
+      this._remember({ ems_mode: mode });
+      this.requestUpdate();
+      if (timedOut) {
+        this._showToast(this._t(
+          `No acknowledgement within ${EMS_ACK_TIMEOUT_MS / 1000} s. The selected mode (${mode}) was kept; check the device state later.`,
+          `设备在 ${EMS_ACK_TIMEOUT_MS / 1000} 秒内没有应答，已保留所选模式（${mode}），请稍后确认设备状态。`,
+        ), false);
+      }
     }
 
     /** The mode the device itself reports, or "" when it is not known.
