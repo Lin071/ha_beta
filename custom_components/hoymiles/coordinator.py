@@ -6,11 +6,13 @@ and fans the decoded JSON out to the entities.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 from datetime import datetime, timedelta
-from typing import Any
+from functools import partial
+from typing import Any, Awaitable, Callable
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -22,11 +24,13 @@ from homeassistant.util import dt as dt_util
 from . import mqtt_util
 from .power_repeat import get_manager as get_repeat_manager
 from .power_repeat import get_topic_manager
+from .power_repeat import lease_mode_verdict
 from .dashboard import async_set_system_view
 from .const import (
     AVAILABILITY_STARTUP_GRACE_SECONDS,
     AVAILABILITY_WATCHDOG_SECONDS,
     DOMAIN,
+    EMS_MODE_ACK_TIMEOUT_SECONDS,
     EMS_MODE_ECHO_GUARD_SECONDS,
     EMS_MODE_FINE_CTRL,
     EMS_MODE_METER,
@@ -71,6 +75,7 @@ from .const import (
     T_ALARM_STATE,
     T_AVAILABILITY,
     T_DEVICE_STATE,
+    T_EMS_MODE_ACK,
     T_EMS_MODE_CMD,
     T_EMS_MODE_STATE,
     T_EVENT_STATE,
@@ -148,6 +153,15 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.dev_id = dev_id
         self.data = {}
+        # How many payloads each source has received, ever.  Home Assistant keeps
+        # a state and its attributes untouched when a message repeats the previous
+        # one byte for byte, so `last_updated` does not move - and that makes a
+        # second identical answer indistinguishable from silence.  The TOU editor
+        # waits for exactly that answer (a device with no plan replies
+        # `tou_plan not configured` for every weekday, the same words each time),
+        # so the counter rides along in the sensor attributes and gives the card a
+        # signal that is guaranteed to change whenever something arrived.
+        self.rx: dict[str, int] = {}
         # Last commanded per phase output limit (protocol §15).  Populated from
         # the command topic itself, so values written by the firmware entity or
         # by any other client are picked up too.
@@ -186,6 +200,14 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the state topic of the firmware's (otherwise optimistic) select.
         self._ems_mode_state: str | None = None
         self._ems_mode_command_time = 0.0
+        # V0.6.9 §9: one in-flight mode command waiting for ``ems_mode/ack``.
+        # ``_ems_mode_state`` only moves on status 0 (or when no answer arrives
+        # before the timeout, which keeps the requested mode); an explicit
+        # rejection leaves the previously confirmed mode in force (no re-send).
+        self._ems_mode_pending: dict[str, Any] | None = None
+        self._ems_mode_pending_cancel: Callable[[], None] | None = None
+        self._ems_mode_tx_seq = 0
+        self._ems_mode_tx_last: dict[str, Any] | None = None
         # When the last **authoritative** mode report (`event/state`) arrived.
         # ``system/state`` is a five minute snapshot and can be built before a
         # mode command was applied, yet reach us minutes later - measured, it
@@ -299,6 +321,45 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._role
 
     @property
+    def ems_mode_current(self) -> str | None:
+        """The EMS mode commands and leases currently belong to.
+
+        ``_ems_mode_state`` follows the confirmed mode: device reports (through
+        the echo guard) and successful ``ems_mode/ack`` answers.  A command in
+        flight is deliberately *not* reflected here until the device accepts it;
+        ``_ems_mode_reported`` is the last raw report, used only while the mirror
+        has never been set.
+        """
+        return self._ems_mode_state or self._ems_mode_reported or self.ems_mode_reported
+
+    @property
+    def ems_mode_tx(self) -> dict[str, Any]:
+        """The EMS mode command transaction, for the card to observe (§9)."""
+        pending = self._ems_mode_pending
+        if pending is not None:
+            return {
+                "seq": pending["seq"],
+                "state": "pending",
+                "ok": False,
+                "mode": pending["mode"],
+                "previous": pending["previous"],
+                "status": None,
+                "err_msg": None,
+                "timeout_s": EMS_MODE_ACK_TIMEOUT_SECONDS,
+            }
+        if self._ems_mode_tx_last is not None:
+            return dict(self._ems_mode_tx_last)
+        return {
+            "seq": self._ems_mode_tx_seq,
+            "state": "idle",
+            "ok": False,
+            "mode": None,
+            "previous": None,
+            "status": None,
+            "err_msg": None,
+        }
+
+    @property
     def system_view_keep(self) -> bool:
         """Should the generated dashboard keep its System view?
 
@@ -354,6 +415,10 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if scope == ROLE_MASTER_ONLY:
             # A stand-alone unit is not a master: §29/§30 do not apply to it.
             return self._role == ROLE_MASTER
+
+        if scope == ROLE_SINGLE:
+            # `fine_ctrl` (§13/§14) is a single-unit feature by product rule.
+            return self._role == ROLE_SINGLE
 
         if scope == ROLE_MULTIPHASE_MASTER:
             if self._role != ROLE_MASTER:
@@ -436,18 +501,15 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _note_role(self, payload: dict[str, Any], source: str) -> None:
         """Remember the role / phase capability reported by the device."""
         changed = False
+        role_changed = False
 
         role = payload.get("role")
         if isinstance(role, str) and role in (ROLE_SINGLE, ROLE_MASTER, ROLE_SLAVE):
             if self._role != role:
-                became_slave = role == ROLE_SLAVE
                 self._role = role
+                role_changed = True
                 changed = True
                 _LOGGER.info("Device %s reports role %r", self.dev_id, role)
-                if became_slave:
-                    # A lease armed while the unit was a master must not keep
-                    # publishing §10 / §12 topics after it demoted itself.
-                    self.hass.async_create_task(self._async_stop_master_jobs())
 
         # §46 `system/state` has no `role`, but it does prove the unit is a
         # master or single unit (a slave never publishes it).  V0.6.6 added the
@@ -467,6 +529,12 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if changed:
             self._apply_role_to_discovery()
             self.hass.async_create_task(self._async_publish_role_availability())
+        if role_changed:
+            # Hand the new role to the patcher **first**: tasks may start
+            # eagerly, and the lease check reads the modes the patcher now
+            # announces.  It names no mode or lease kind - every job is compared
+            # through the mode it recorded when it was armed.
+            self.hass.async_create_task(self._async_revalidate_leases())
 
     @callback
     def _apply_role_to_discovery(self) -> None:
@@ -487,16 +555,51 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 patcher.set_role(self._role)
             return
 
-    async def _async_stop_master_jobs(self) -> None:
-        """Cancel the re-publish jobs of topics a slave may not own."""
-        try:
-            await get_repeat_manager(self.hass).async_stop(self.dev_id)
-        except Exception:  # noqa: BLE001 - never break the handler
-            _LOGGER.debug("Unable to stop power_ctrl repeat", exc_info=True)
-        try:
-            await get_topic_manager(self.hass).async_stop(self.dev_id, "meter_ctrl")
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Unable to stop meter_ctrl repeat", exc_info=True)
+    @callback
+    def schedule_lease_revalidation(self) -> None:
+        """Re-check every lease now (called when the announced profile moves)."""
+        self.hass.async_create_task(self._async_revalidate_leases())
+
+    async def _async_revalidate_leases(self) -> None:
+        """Stop every lease whose recorded mode is no longer in force.
+
+        Generic on purpose: each repeat job carries the EMS mode it was armed
+        in, and ``lease_mode_verdict`` checks that against the modes the unit
+        announces now and the mode it currently runs.  No mode or lease kind is
+        named here, so a new lease topic follows the same rule automatically.
+        A lease waiting for a rebuilt profile after ``attributes`` is kept.
+        """
+        jobs: list[tuple[str, str | None, Callable[[], Awaitable[None]]]] = []
+        manager = get_repeat_manager(self.hass)
+        item = manager.active(self.dev_id)
+        if item is not None:
+            jobs.append((
+                "power_ctrl",
+                item.mode,
+                lambda: manager.async_stop(self.dev_id),
+            ))
+        topic_manager = get_topic_manager(self.hass)
+        for kind in topic_manager.kinds_for(self.dev_id):
+            topic_item = topic_manager.active(self.dev_id, kind)
+            if topic_item is not None:
+                jobs.append((
+                    kind,
+                    topic_item.mode,
+                    lambda k=kind: topic_manager.async_stop(self.dev_id, k),
+                ))
+        for kind, mode, stop in jobs:
+            if lease_mode_verdict(self.hass, self.dev_id, mode) != "deny":
+                continue
+            try:
+                await stop()
+                _LOGGER.info(
+                    "%s repeat for %s stopped: mode %s is no longer announced or in force",
+                    kind,
+                    self.dev_id,
+                    mode,
+                )
+            except Exception:  # noqa: BLE001 - never break the handler
+                _LOGGER.debug("Unable to stop %s repeat", kind, exc_info=True)
 
     async def async_setup(self) -> None:
         """Subscribe to all device topics and start the availability watchdog."""
@@ -527,6 +630,16 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.hass,
                 mqtt_util.topic(T_EMS_MODE_CMD, self.dev_id),
                 self._handle_ems_mode_command,
+                1,
+            )
+        )
+
+        # Protocol V0.6.9 §9: the device answers every mode command here.
+        self._unsubscribes.append(
+            await mqtt_util.mqtt.async_subscribe(
+                self.hass,
+                mqtt_util.topic(T_EMS_MODE_ACK, self.dev_id),
+                self._handle_ems_mode_ack,
                 1,
             )
         )
@@ -579,6 +692,7 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_shutdown(self) -> None:
         """Cancel all subscriptions and leave a usable retained state."""
+        self._cancel_ems_mode_pending()
         for unsub in self._unsubscribes:
             unsub()
         self._unsubscribes.clear()
@@ -694,28 +808,270 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # EMS mode select state (protocol §3 / §12)
     # ------------------------------------------------------------------
     @callback
+    def _clear_ems_mode_pending_timer(self) -> None:
+        cancel = self._ems_mode_pending_cancel
+        self._ems_mode_pending_cancel = None
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:  # noqa: BLE001 - timer may already be gone
+                pass
+
+    @callback
+    def _finish_ems_mode_tx(
+        self,
+        pending: dict[str, Any],
+        *,
+        state: str,
+        status: int | None,
+        err_msg: str,
+    ) -> dict[str, Any]:
+        """Close one in-flight mode command and publish its result."""
+        if self._ems_mode_pending is pending:
+            self._ems_mode_pending = None
+        self._clear_ems_mode_pending_timer()
+        result = {
+            "seq": pending["seq"],
+            "state": state,
+            "ok": state == "ok",
+            "mode": pending["mode"],
+            "previous": pending["previous"],
+            "status": status,
+            "err_msg": err_msg,
+            "timeout": state == "timeout",
+            "at": dt_util.utcnow().isoformat(),
+        }
+        self._ems_mode_tx_last = result
+        future = pending.get("future")
+        if isinstance(future, asyncio.Future) and not future.done():
+            future.set_result(dict(result))
+        return result
+
+    @callback
+    def _cancel_ems_mode_pending(self) -> None:
+        """Drop an in-flight command without changing the confirmed mode."""
+        pending = self._ems_mode_pending
+        if pending is None:
+            self._clear_ems_mode_pending_timer()
+            return
+        self._finish_ems_mode_tx(
+            pending,
+            state="error",
+            status=None,
+            err_msg="cancelled",
+        )
+
+    @callback
+    def abort_ems_mode_command(self, future: asyncio.Future[dict[str, Any]] | None = None) -> None:
+        """Cancel the pending command whose MQTT publish failed."""
+        pending = self._ems_mode_pending
+        if pending is None:
+            return
+        if future is not None and pending.get("future") is not future:
+            return
+        self._finish_ems_mode_tx(
+            pending,
+            state="error",
+            status=None,
+            err_msg="publish failed",
+        )
+
+    @callback
+    def note_ems_mode_command(
+        self,
+        mode: str,
+        *,
+        source: str = "mqtt",
+    ) -> asyncio.Future[dict[str, Any]] | None:
+        """Record a mode command and wait for ``ems_mode/ack`` (V0.6.9 §9).
+
+        The confirmed mode is **not** moved here.  The device judges whether the
+        target mode is currently possible and answers on the ack topic; status 0
+        commits the target, an explicit non-zero status keeps the previously
+        confirmed mode in force without re-sending a command, and no answer
+        within ``EMS_MODE_ACK_TIMEOUT_SECONDS`` keeps the requested mode selected.
+        Starting the timer synchronously
+        also means the service and the broker echo of the same command share one
+        transaction instead of restarting the wait.
+        """
+        if mode not in EMS_MODES:
+            return None
+        pending = self._ems_mode_pending
+        if pending is not None and pending.get("mode") == mode:
+            # The service and the MQTT command subscriber both observe this
+            # command; keep the original transaction and its timeout.
+            return pending.get("future")
+        if pending is not None:
+            self._finish_ems_mode_tx(
+                pending,
+                state="error",
+                status=None,
+                err_msg="superseded by a newer mode command",
+            )
+            _LOGGER.info(
+                "EMS mode command %s for %s superseded before acknowledgement",
+                pending["mode"],
+                self.dev_id,
+            )
+        previous = self.ems_mode_current
+        self._ems_mode_tx_seq += 1
+        seq = self._ems_mode_tx_seq
+        future: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
+        self._ems_mode_pending = {
+            "seq": seq,
+            "mode": mode,
+            "previous": previous,
+            "started": time.monotonic(),
+            "source": source,
+            "future": future,
+        }
+        self._ems_mode_command_time = time.monotonic()
+        self._ems_mode_pending_cancel = async_call_later(
+            self.hass,
+            EMS_MODE_ACK_TIMEOUT_SECONDS,
+            partial(self._ems_mode_ack_timeout, seq),
+        )
+        _LOGGER.debug(
+            "EMS mode command %s for %s sent (%s); waiting %s s for ack",
+            mode,
+            self.dev_id,
+            source,
+            EMS_MODE_ACK_TIMEOUT_SECONDS,
+        )
+        return future
+
+    async def _ems_mode_ack_timeout(self, seq: int, _now: Any = None) -> None:
+        """Timeout callback; runs on the event loop like the ack path."""
+        pending = self._ems_mode_pending
+        if pending is None or pending.get("seq") != seq:
+            return
+        self._ems_mode_pending_cancel = None
+        target = pending["mode"]
+        # No answer is not a rejection: the command may well have been applied.
+        # Keep the requested mode as the current selection (and publish it on
+        # our state topic) so the UI does not flip back on a silent device.
+        self._ems_mode_state = target
+        self._finish_ems_mode_tx(
+            pending,
+            state="timeout",
+            status=None,
+            err_msg="",
+        )
+        _LOGGER.warning(
+            "EMS mode command %s for %s timed out after %s s without ems_mode/ack; "
+            "keeping the requested mode",
+            target,
+            self.dev_id,
+            EMS_MODE_ACK_TIMEOUT_SECONDS,
+        )
+        await self._async_ems_mode_ack_success(target)
+
+    @callback
     def _handle_ems_mode_command(self, msg: Any) -> None:
-        """Echo a commanded EMS mode onto the select's state topic."""
-        mode = mqtt_util.payload_to_text(msg.payload)
-        if mode is None:
+        """Observe a commanded EMS mode on its way to the device."""
+        text = mqtt_util.payload_to_text(msg.payload)
+        if text is None:
+            return
+        if getattr(msg, "retain", False):
+            # §8 commands are non-retained.  A retained copy is a leftover from
+            # some earlier publisher, not a command issued now; treating it as
+            # one would open a transaction that can only time out on start-up.
+            _LOGGER.debug(
+                "Ignoring retained EMS mode command %r for %s", text, self.dev_id
+            )
+            return
+        if mqtt_util.is_own_publish(msg.topic, text):
+            # The service already registered this transaction before it
+            # published; its echo must not open a second pending command.
             return
 
-        mode = mode.strip('"')
+        mode = text.strip('"')
         if mode not in EMS_MODES:
             return
 
-        # V0.6.7 §7/§8 are 角色: 不限, so the picker offers every mode to every
-        # unit and a command has to be echoed back whatever the role is.  The
-        # role still decides which *blocks* the cards draw (§9-§12, §15-§20 are
-        # 主机和单机); refusing the echo here would leave the picker showing a
-        # pending mode for two and a half minutes on a slave.
-        self.hass.async_create_task(self._async_stop_repeat_if_needed(mode))
+        # Any client may publish the command topic; every command goes through
+        # the same ack wait.  The confirmed select state stays unchanged until
+        # the device answers status 0.
+        self.note_ems_mode_command(mode, source="mqtt")
 
-        self._ems_mode_command_time = time.monotonic()
-        if mode == self._ems_mode_state:
+    @callback
+    def _handle_ems_mode_ack(self, msg: Any) -> None:
+        """Apply the device's answer to the in-flight mode command (§9)."""
+        if getattr(msg, "retain", False):
+            _LOGGER.debug("Ignoring retained EMS mode ack for %s", self.dev_id)
+            return
+        text = mqtt_util.payload_to_text(msg.payload)
+        if text is None:
+            return
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Ignoring non-JSON EMS mode ack for %s: %s", self.dev_id, text
+            )
+            return
+        if not isinstance(payload, dict):
+            return
+        try:
+            status = int(payload.get("status"))
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Ignoring EMS mode ack without a numeric status for %s: %s",
+                self.dev_id,
+                text,
+            )
+            return
+        err_msg = payload.get("err_msg")
+        err_msg = "" if err_msg is None else str(err_msg)
+
+        pending = self._ems_mode_pending
+        if pending is None:
+            _LOGGER.debug(
+                "EMS mode ack for %s with no pending command: status=%s err_msg=%s",
+                self.dev_id,
+                status,
+                err_msg,
+            )
             return
 
-        self.hass.async_create_task(self._async_publish_ems_mode_state(mode))
+        target = pending["mode"]
+        if status == 0:
+            # Commit before resolving the waiter: services and cards that see
+            # "ok" can immediately rely on the new mode being the current one.
+            self._ems_mode_state = target
+            self._finish_ems_mode_tx(
+                pending,
+                state="ok",
+                status=status,
+                err_msg=err_msg or "success",
+            )
+            _LOGGER.info(
+                "EMS mode command %s for %s acknowledged (status=0)", target, self.dev_id
+            )
+            self.hass.async_create_task(self._async_ems_mode_ack_success(target))
+            return
+
+        self._finish_ems_mode_tx(
+            pending,
+            state="error",
+            status=status,
+            err_msg=err_msg or f"status {status}",
+        )
+        _LOGGER.warning(
+            "EMS mode command %s for %s rejected by device: status=%s err_msg=%s; "
+            "keeping %s",
+            target,
+            self.dev_id,
+            status,
+            err_msg,
+            pending["previous"],
+        )
+        self.hass.async_create_task(self._async_revalidate_leases())
+
+    async def _async_ems_mode_ack_success(self, target: str) -> None:
+        """Publish the accepted mode on our state topic and retire old leases."""
+        await self._async_publish_ems_mode_state(target)
+        await self._async_stop_repeat_if_needed(target)
 
     # ------------------------------------------------------------------
     # Virtual meter write counter (protocol §12)
@@ -839,47 +1195,37 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_publish_ems_mode_state(mode)
 
     async def _async_stop_repeat_if_needed(self, mode: str) -> None:
-        """Drop running setpoint repeats that the new mode just made meaningless.
+        """Drop leases that were armed in a different EMS mode.
 
-        ``power_ctrl`` only means anything in ``mqtt_ctrl``, ``fine_ctrl`` only
-        in ``fine_ctrl`` and the virtual meter only in ``meter_ctrl``: in any
-        other mode the device derives the setpoint itself, so a leftover repeat
-        would keep pushing a value the firmware is not using - and, worse,
-        silently resume the old setpoint the next time the user switched back.
-
-        §12 and §42 are leases exactly like §10, so they get the same treatment.
+        Generic: every repeat job records the mode it was armed in, and a new
+        mode report ends exactly those jobs whose recorded mode differs.  There
+        is no table of lease-kind/mode pairs here, so a new lease follows the
+        same rule as soon as it records its mode.
         """
-        topic_manager = get_topic_manager(self.hass)
-        stale = [
-            (kind, wanted)
-            for kind, wanted in (
-                ("meter_ctrl", EMS_MODE_METER),
-                ("fine_ctrl", EMS_MODE_FINE_CTRL),
+        manager = get_repeat_manager(self.hass)
+        item = manager.active(self.dev_id)
+        if item is not None and item.mode != mode:
+            await manager.async_stop(self.dev_id)
+            _LOGGER.info(
+                "EMS mode for %s became %s: stopped the power_ctrl repeat (armed in %s)",
+                self.dev_id,
+                mode,
+                item.mode,
             )
-            if mode != wanted
-        ]
-        for kind, _wanted in stale:
-            if topic_manager.active(self.dev_id, kind) is None:
+
+        topic_manager = get_topic_manager(self.hass)
+        for kind in topic_manager.kinds_for(self.dev_id):
+            topic_item = topic_manager.active(self.dev_id, kind)
+            if topic_item is None or topic_item.mode == mode:
                 continue
             await topic_manager.async_stop(self.dev_id, kind)
             _LOGGER.info(
-                "EMS mode for %s became %s: stopped the %s repeat",
+                "EMS mode for %s became %s: stopped the %s repeat (armed in %s)",
                 self.dev_id,
                 mode,
                 kind,
+                topic_item.mode,
             )
-
-        if mode == EMS_MODE_MQTT_CTRL:
-            return
-        manager = get_repeat_manager(self.hass)
-        if manager.active(self.dev_id) is None:
-            return
-        await manager.async_stop(self.dev_id)
-        _LOGGER.info(
-            "EMS mode for %s became %s: stopped the power_ctrl repeat",
-            self.dev_id,
-            mode,
-        )
 
     async def _async_publish_ems_mode_state(self, mode: str) -> None:
         """Publish the EMS mode, retained so it survives a HA restart."""
@@ -1717,6 +2063,11 @@ decisive.
     # state topics
     # ------------------------------------------------------------------
     @callback
+    def rx_count(self, key: str) -> int:
+        """Return how many payloads this source has received (never resets)."""
+        return self.rx.get(key, 0)
+
+    @callback
     def _make_handler(self, key: str):
         @callback
         def _handler(msg: Any) -> None:
@@ -1743,6 +2094,8 @@ decisive.
             # themselves to unavailable in the same pass.
             if key in (SRC_EVENT, SRC_SYSTEM):
                 self._note_role(payload, key)
+
+            self.rx[key] = self.rx.get(key, 0) + 1
 
             data = dict(self.data)
             data[key] = payload

@@ -264,6 +264,16 @@ function _hmTouRegister(litElement) {
     2: { en: "PV charge", zh: "光伏充电" },
     4: { en: "Discharge", zh: "放电" },
   };
+  /* The limits each mode actually reads (protocol §23): a force charge segment
+     ignores `sl` and `pd`, a PV charge segment ignores `pc` as well, and a
+     discharge segment ignores `sh` and `pc`. All four are still sent - the
+     firmware skips the rest - but the row only offers the ones this mode can
+     act on, so an edit cannot end up in a field nobody reads. */
+  const MODE_FIELDS = {
+    1: ["sh", "pc"],
+    2: ["sh"],
+    4: ["sl", "pd"],
+  };
   const TS_MAX = 96;
 
   /* Device ack codes (const.py TOU_DAY_ACK_STATUS / TOU_WEEK_ACK_STATUS). The
@@ -298,6 +308,16 @@ function _hmTouRegister(litElement) {
      also the cost of "the device answered the same thing as last time". */
   const ACK_WAIT_MS = 1500;
 
+  /* How long **one** weekday gets to answer `tou_plan/get`.  Measured on a live
+     unit (MSA-280519991122, MQTT over TLS, broker on the LAN) by watching the
+     status entity's receive counter: a configured weekday answered in 9.5 s, a
+     refusal in 10.3 s, and the slowest of the sample in 15.3 s - an order of
+     magnitude slower than the 2-5 s the old comment assumed, which is why a
+     25 s wait was really "one missed packet and the read is over".  30 s is
+     twice the observed worst case, and a fully silent week - seven times this -
+     still finishes inside four minutes. */
+  const WEEKDAY_REPLY_MS = 30000;
+
   /* Protocol §7 `options`. Used to tell "the entity reports a real mode" from
      "it is unknown / unavailable", so a missing value never wins over a real one. */
   const EMS_MODES = ["general", "mqtt_ctrl", "fine_ctrl", "tou_plan", "meter_ctrl"];
@@ -328,9 +348,47 @@ function _hmTouRegister(litElement) {
     const m = s * 15;
     return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
   }
+  /**
+   * The one field guaranteed to move when a payload arrives.
+   *
+   * Home Assistant leaves the state **and** its attributes untouched when a
+   * message repeats the previous one byte for byte, and `last_updated` then does
+   * not advance either. A device with no plan answers `tou plan not configured`
+   * for every weekday - the same bytes each time - so from the second one on it
+   * looks silent. The integration therefore counts the payloads each source has
+   * received and exposes the count as the `rx` attribute; `last_reported` and
+   * `last_updated` are only fallbacks for an entity that predates it.
+   */
+  function answerStamp(state) {
+    if (!state) return null;
+    const attrs = state.attributes || {};
+    if (attrs.rx != null) return `rx:${attrs.rx}`;
+    if (state.last_reported) return `rep:${state.last_reported}`;
+    return `upd:${state.last_updated}`;
+  }
+
   /** A fresh segment: charge to 100 %, discharge to 10 %, 1000 W both ways. */
   function newSegment(ts, te) {
     return { mode: 1, ts, te, sh: 100, sl: 10, pc: 1000, pd: 1000 };
+  }
+
+  /**
+   * Every one of the four limits a segment carries, filling in a default for
+   * any the device left out of a read-back plan.
+   *
+   * A mode ignores half of them, but they are still part of the payload the
+   * firmware parses: a key that arrives as `undefined` is worse than a value it
+   * discards, so the hidden half holds a number. Existing values are never
+   * touched, which is why switching a segment to another mode and back keeps
+   * what the user typed.
+   */
+  function withLimits(seg) {
+    const base = newSegment(Number(seg.ts) || 0, Number(seg.te) || 1);
+    const out = { ...seg };
+    ["sh", "sl", "pc", "pd"].forEach((field) => {
+      if (!Number.isFinite(Number(seg[field]))) out[field] = base[field];
+    });
+    return out;
   }
 
   class HoymilesTouEditor extends LitElement {
@@ -661,9 +719,8 @@ function _hmTouRegister(litElement) {
 
         .hd { display: none; }
 
-        /* Colour key for the three modes, plus the one sentence that explains
-           what the four numbers want. Without them the coloured bars and the
-           boxes below are decoration with no meaning attached. */
+        /* Colour key for the three modes. The segment rows spell out their own
+           fields, so the key only has to say what the colours mean. */
         .legend { display: flex; flex-wrap: wrap; align-items: center;
                   gap: 4px 13px; margin: 0 0 10px; font-size: 11.5px;
                   color: var(--secondary-text-color); }
@@ -673,10 +730,6 @@ function _hmTouRegister(litElement) {
         .legend .sw.m1 { background: #ea580c; }
         .legend .sw.m2 { background: #16a34a; }
         .legend .sw.m4 { background: #2563eb; }
-        .legend .sp { flex: 1 1 auto; }
-        .legend .how { white-space: normal; }
-        .legend .how b { font-weight: 700;
-                         color: var(--primary-text-color); }
 
         /* ================================================================== *
          * The 24 h shape of the selected day
@@ -885,19 +938,23 @@ function _hmTouRegister(litElement) {
       return (Number(this._draft && this._draft.curWd) || 0) + 1;
     }
 
-    /** Two schedules are the same plan when every field of every segment matches. */
+    /**
+     * Two schedules are the same plan when every field of every segment matches.
+     *
+     * The limits a mode ignores do not count: the device throws them away, so
+     * two discharge segments that differ only in `sh`/`pc` are the same plan and
+     * should share one day number instead of burning one of the eight the
+     * device stores.
+     */
     _samePlan(a, b) {
       if (a === b) return true;
       if (!a || !b || a.length !== b.length) return false;
-      return a.every((s, i) => (
-        Number(s.mode) === Number(b[i].mode)
-        && Number(s.ts) === Number(b[i].ts)
-        && Number(s.te) === Number(b[i].te)
-        && Number(s.sh) === Number(b[i].sh)
-        && Number(s.sl) === Number(b[i].sl)
-        && Number(s.pc) === Number(b[i].pc)
-        && Number(s.pd) === Number(b[i].pd)
-      ));
+      return a.every((s, i) => {
+        if (Number(s.mode) !== Number(b[i].mode)) return false;
+        if (Number(s.ts) !== Number(b[i].ts) || Number(s.te) !== Number(b[i].te)) return false;
+        const fields = MODE_FIELDS[Number(s.mode)] || MODE_FIELDS[1];
+        return fields.every((f) => Number(s[f]) === Number(b[i][f]));
+      });
     }
 
     /**
@@ -1463,10 +1520,10 @@ function _hmTouRegister(litElement) {
      * after this one answered or timed out - so a fresh refusal that arrives
      * while this weekday is being waited for is this weekday's answer.
      */
-    async _fetchPlan(week, { allowStale = false } = {}) {
+    async _fetchPlan(week, { allowStale = false, timeoutMs = WEEKDAY_REPLY_MS } = {}) {
       const statusId = this._statusEntity();
       const before = this._hass.states[statusId];
-      const beforeUpdate = before ? before.last_updated : null;
+      const beforeStamp = answerStamp(before);
 
       if (this._hasIntegration()) {
         await this._hass.callService("hoymiles", "get_tou_plan", { dev_id: this._dev(), week });
@@ -1474,17 +1531,24 @@ function _hmTouRegister(litElement) {
         await this._publish(`homeassistant/sensor/${this._dev()}/tou_plan/get`, { week });
       }
 
-      // Measured latency is 1 s .. 15 s, so wait 25 s: a false "no reply" is
-      // worse than a slow one, because it makes a successful save look broken.
+      /* One deadline per weekday, not a fixed number of polls: the wait is a
+         property of this question, and the caller decides how long it is (the
+         week read gives every weekday the same budget, the save-time check
+         gives it less because the device has just answered). */
       let state = null;
       let fresh = false;
       let refused = false;
-      for (let i = 0; i < 50; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
         state = this._hass.states[statusId];
         if (!state) continue;
         const seen = state.attributes || {};
-        const changed = state.last_updated !== beforeUpdate;
+        /* `answerStamp` is what makes a repeated refusal count as an answer -
+           see the helper: Home Assistant leaves an identical payload's state and
+           attributes untouched, so `last_updated` alone reports silence for a
+           device that is in fact answering every single weekday. */
+        const changed = answerStamp(state) !== beforeStamp;
         // The normal answer, tagged with the weekday it belongs to.
         if (seen.week === week) {
           if (changed) { fresh = true; break; }
@@ -1563,17 +1627,21 @@ function _hmTouRegister(litElement) {
       // second means the table is partially unknown and saving it would erase
       // the weekdays that were not read.
       const unknown = [];
-      /* The device answers "no TOU plan configured" for the whole device, not
-         per weekday, so the first refusal is the end of the question: there is
-         nothing to read and all seven weekdays are free. */
-      let noPlan = false;
-      let silence = 0;
+      /* "not configured" is the device's answer both for a unit that holds no
+         plan at all and for a single weekday whose day plan is empty - the same
+         words either way. Breaking out of the read on the *first* refusal
+         therefore turned a partly configured week into "nothing to read": the
+         remaining weekdays were never asked, the table came back partial and
+         saving stayed blocked. The verdict is only safe once every weekday has
+         refused, so it is decided after the loop. */
+      let refused = 0;
 
       for (let index = 0; index < WEEK.length; index += 1) {
         const name = WEEK[index];
         this._busyStep(index, null, this._t(
-          `waiting for the device (${index + 1}/7)...`,
-          `等待设备响应（${index + 1}/7）...`));
+          `waiting for the device (${index + 1}/7, up to `
+          + `${Math.round(WEEKDAY_REPLY_MS / 1000)} s)...`,
+          `等待设备响应（${index + 1}/7，最多 ${Math.round(WEEKDAY_REPLY_MS / 1000)} 秒）...`));
         let attrs = null;
         try {
           // allowStale: for display, the entity's previous answer for this
@@ -1582,8 +1650,6 @@ function _hmTouRegister(litElement) {
         } catch (err) {
           this._busyStep(index, `${this._weekLabel(name)}: ${err.message || err}`);
           unknown.push(name);
-          silence += 1;
-          if (silence >= 2) break;
           continue;
         }
         if (!attrs) {
@@ -1591,19 +1657,15 @@ function _hmTouRegister(litElement) {
             `${name}: no reply - unknown, not "unconfigured"`,
             `${this._weekLabel(name)}：无应答——状态未知，不等于「未配置」`));
           unknown.push(name);
-          /* Two silences in a row mean the device is not answering at all, so
-             grinding through the remaining weekdays only makes the user wait
-             3 more times 25 s for the same answer. Three weekdays are enough
-             to tell "asleep" from "one lost packet"; the rest are reported as
-             unknown, which still blocks saving. */
-          silence += 1;
-          if (silence >= 2) {
-            WEEK.slice(index + 1).forEach((rest) => unknown.push(rest));
-            break;
-          }
+          /* Every weekday is asked, no matter how many came back empty. A read
+             is the user's one chance to learn what the device holds, and it
+             used to give up after two silent weekdays - which is how a plan
+             that was there all along came back as "2/7, the rest unknown".
+             The cost of asking all seven is bounded by the per-weekday timeout
+             (`WEEKDAY_REPLY_MS`), and an unknown weekday still blocks saving,
+             so nothing is written on the strength of a guess. */
           continue;
         }
-        silence = 0;
         if (attrs.refused) {
           const reason = String(attrs.err_msg || "").trim();
           this._busyStep(index, this._t(
@@ -1615,13 +1677,7 @@ function _hmTouRegister(litElement) {
              save blocked. */
           const absent = /not\s*(yet\s*)?(config|set)|未配置|未设置/i.test(reason);
           if (!absent) { unknown.push(name); continue; }
-          /* A device with no plan answers this way for all seven weekdays, so
-             there is nothing left to ask: stop here instead of waiting out
-             six more timeouts. */
-          if (!answered) {
-            noPlan = true;
-            break;
-          }
+          refused += 1;
           continue;
         }
         const dayIdx = Number(attrs.day_idx) || 0;
@@ -1629,6 +1685,9 @@ function _hmTouRegister(litElement) {
         if (!dayIdx || !plan.length) {
           this._busyStep(index, `${this._weekLabel(name)}: ${attrs.err_msg
             || this._t("not configured", "未配置")}`);
+          /* A "success" carrying no day plan is the same verdict as a refusal:
+             nothing is stored for this weekday. */
+          refused += 1;
           continue;
         }
         /* The device may point several weekdays at one day plan, or use day8.
@@ -1645,6 +1704,10 @@ function _hmTouRegister(litElement) {
       }
 
       this._weekUnknown = unknown;
+      /* Nothing is stored only when **every** weekday said so and none of them
+         went unanswered: one empty weekday is a partial week, not an empty
+         device. */
+      const noPlan = answered === 0 && refused === WEEK.length && !unknown.length;
       /* Land on today when it has a plan, otherwise on the first weekday that
          does: opening the editor on an empty weekday after a successful read
          would look like the read failed. */
@@ -1732,7 +1795,10 @@ function _hmTouRegister(litElement) {
 
         if (Array.isArray(attrs.day_plan) && attrs.day_plan.length) {
           const wd = Math.max(0, WEEK.indexOf(attrs.week || week));
-          const days = { ...this._draft.days, [wd + 1]: attrs.day_plan.map((s) => ({ ...s })) };
+          const days = {
+            ...this._draft.days,
+            [wd + 1]: attrs.day_plan.map((s) => withLimits({ ...s })),
+          };
           this._draft = { ...this._draft, days, curWd: wd };
           this._logLine("ok", `${week} · ${attrs.day_plan.length} ${this._t("segments", "段")}`);
         } else {
@@ -1804,20 +1870,31 @@ function _hmTouRegister(litElement) {
           }
           taken.push({ ts, te, index });
 
+          /* Only what this mode reads is checked. A field the row does not even
+             show must never block a send - the user could not correct it. */
           const mode = Number(seg.mode);
-          const sh = Number(seg.sh);
-          const sl = Number(seg.sl);
-          if ((mode === 1 || mode === 2) && (sh < 10 || sh > 100)) {
-            add(row, "sh% must be 10-100 for a charging segment", "充电段的 sh% 必须在 10-100");
+          const fields = MODE_FIELDS[mode] || MODE_FIELDS[1];
+          if (fields.indexOf("sh") !== -1) {
+            const sh = Number(seg.sh);
+            if (!Number.isFinite(sh) || sh < 10 || sh > 100) {
+              add(row, "sh% must be 10-100 for a charging segment", "充电段的 sh% 必须在 10-100");
+            }
           }
-          if (mode === 4 && (sl < 10 || sl > 100)) {
-            add(row, "sl% must be 10-100 for a discharging segment", "放电段的 sl% 必须在 10-100");
+          if (fields.indexOf("sl") !== -1) {
+            const sl = Number(seg.sl);
+            if (!Number.isFinite(sl) || sl < 10 || sl > 100) {
+              add(row, "sl% must be 10-100 for a discharging segment", "放电段的 sl% 必须在 10-100");
+            }
           }
-          if (!Number.isFinite(Number(seg.pc)) || Number(seg.pc) < 0) {
-            add(row, "pc must not be negative", "pc 不能为负数");
+          if (fields.indexOf("pc") !== -1) {
+            if (!Number.isFinite(Number(seg.pc)) || Number(seg.pc) < 0) {
+              add(row, "pc must not be negative", "pc 不能为负数");
+            }
           }
-          if (!Number.isFinite(Number(seg.pd)) || Number(seg.pd) < 0) {
-            add(row, "pd must not be negative", "pd 不能为负数");
+          if (fields.indexOf("pd") !== -1) {
+            if (!Number.isFinite(Number(seg.pd)) || Number(seg.pd) < 0) {
+              add(row, "pd must not be negative", "pd 不能为负数");
+            }
           }
         });
       }
@@ -1948,10 +2025,10 @@ function _hmTouRegister(litElement) {
            of the cost: a read-back cost one `tou_plan/get` per weekday, each
            taking seconds, so verifying a save used to take minutes.
 
-           The ack payload is a *value*, not an event: an identical result does
-           not refresh `last_updated`, so the wait below is bounded. A rejected
-           plan always produces a new payload (the code changes), and that is
-           the only case worth reacting to. */
+           The ack payload is a *value*, not an event: an identical result
+           leaves the entity untouched, so the wait below is bounded - and it is
+           stamped with `answerStamp`, which counts payloads rather than state
+           changes, so a repeated acknowledgement still reads as "answered". */
         const dayAckId = this._dayAckEntity();
         for (let n = 0; n < sending.length; n += 1) {
           const plan = packed.plans[n];
@@ -2033,10 +2110,10 @@ function _hmTouRegister(litElement) {
       this.requestUpdate();
     }
 
-    /** `last_updated` of an ack entity, the cheap way to spot a new payload. */
+    /** Stamp of an ack entity, the cheap way to spot a new payload. */
     _ackStamp(entityId) {
       const state = entityId ? this._hass.states[entityId] : null;
-      return state ? state.last_updated : null;
+      return answerStamp(state);
     }
 
     /**
@@ -2054,7 +2131,7 @@ function _hmTouRegister(litElement) {
       for (let i = 0; i < steps; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 250));
         const now = state();
-        if (now && now.last_updated !== before) break;
+        if (now && answerStamp(now) !== before) break;
       }
       const now = state();
       if (!now) return null;
@@ -2068,7 +2145,7 @@ function _hmTouRegister(litElement) {
       const entry = (table || {})[code];
       return {
         code,
-        changed: now.last_updated !== before,
+        changed: answerStamp(now) !== before,
         text: entry ? this._t(entry.en, entry.zh) : String(attrs.err_msg || now.state),
       };
     }
@@ -2076,6 +2153,10 @@ function _hmTouRegister(litElement) {
     _setSegment(day, index, field, value) {
       const segments = this._draft.days[day].slice();
       segments[index] = { ...segments[index], [field]: value };
+      /* Switching the mode brings a different pair of limits into play. They
+         are already in the segment (or get the default here), so the row never
+         shows an empty box for a field the mode just started reading. */
+      if (field === "mode") segments[index] = withLimits(segments[index]);
       this._draft = { ...this._draft, days: { ...this._draft.days, [day]: segments } };
       this._dirty = true;
       this.requestUpdate();
@@ -2273,9 +2354,10 @@ function _hmTouRegister(litElement) {
                 + "每个时段的开始时间接在上一段结束之后；结束时间到 24:00 表示这一天已经排满。")}</p>
               <p>${this._t(
                 "Weekdays with exactly the same segments share one plan on the device, which is "
-                + "why they are drawn in the same colour - editing one of them changes all of them.",
-                "时段完全相同的星期在设备上共用同一份计划，所以显示为同一种颜色——"
-                + "改动其中一天，共用这份计划的其它星期会跟着变。")}</p>
+                + "why they are drawn in the same colour. Editing one of them gives that weekday "
+                + "a plan of its own and leaves the other weekdays exactly as they were.",
+                "时段完全相同的星期在设备上共用同一份计划，所以显示为同一种颜色。"
+                + "改动其中一天，那一天会单独生成一份新计划，其它共用它的星期保持原样。")}</p>
               <p>${this._t(
                 "Read fetches the plan the device is running; Send writes this table to the device "
                 + "and checks the receipt it sends back. Reading first is not compulsory: if the "
@@ -2371,11 +2453,6 @@ function _hmTouRegister(litElement) {
             <span class="lg"><i class="sw m1"></i>${this._t("Force charge", "强制充电")}</span>
             <span class="lg"><i class="sw m2"></i>${this._t("PV charge", "光伏充电")}</span>
             <span class="lg"><i class="sw m4"></i>${this._t("Discharge", "放电")}</span>
-            <span class="sp"></span>
-            <span class="how">${this._t("Each row: ", "每行：")}<b>${this._t("charge to", "充电至")}</b>
-              / <b>${this._t("discharge to", "放电至")}</b>
-              ${this._t("is the battery level to stop at, ", "是停止时到达的电量，")}
-              <b>W</b> ${this._t("is the power limit.", "是功率上限。")}</span>
           </div>
 
           ${segments.length ? html`
@@ -2416,6 +2493,12 @@ function _hmTouRegister(litElement) {
               );
               const endFrom = Math.min(ts + 1, te);
               const endTo = Math.min(TS_MAX, Math.max(endFrom, win.hi, te));
+              /* Only the limits this mode acts on are offered: a discharge pair
+                 on a charging segment is not a setting, it is a field the
+                 firmware never reads. The hidden pair keeps its value and is
+                 sent along, so nothing has to be filled in by hand. */
+              const limits = MODE_FIELDS[Number(seg.mode)] || MODE_FIELDS[1];
+              const shows = (field) => limits.indexOf(field) !== -1;
               return html`
               <div class="seg-row" style="--mc:${this._modeColor(seg.mode)}">
                 <select class="smode"
@@ -2447,6 +2530,7 @@ function _hmTouRegister(litElement) {
                 </span>
                 <span class="slen">${this._durationLabel(ts, te)}</span>
                 <span class="slim">
+                  ${shows("sh") ? html`
                   <label class="nfl ch" title=${this._t(
                     "Charge until the battery reaches this state of charge.",
                     "充电到该电量百分比为止。")}>
@@ -2455,16 +2539,18 @@ function _hmTouRegister(litElement) {
                       <input type="number" min="10" max="100" step="1" .value=${seg.sh}
                         @change=${(e) => this._setSegment(day, index, "sh", Number(e.target.value))}/><b>%</b>
                     </span>
-                  </label>
+                  </label>` : ""}
+                  ${shows("pc") ? html`
                   <label class="nfl ch" title=${this._t(
-                    "Charging power for this segment.",
-                    "该时段的充电功率。")}>
+                    "Charging power for this segment. PV charge ignores it - the sun sets the power there.",
+                    "该时段的充电功率。光伏充电模式不使用该值——功率由光伏决定。")}>
                     <span class="cap">${this._t("Charge W", "充电功率")}</span>
                     <span class="nf">
                       <input type="number" min="100" step="10" .value=${seg.pc}
                         @change=${(e) => this._setSegment(day, index, "pc", Number(e.target.value))}/><b>W</b>
                     </span>
-                  </label>
+                  </label>` : ""}
+                  ${shows("sl") ? html`
                   <label class="nfl dis" title=${this._t(
                     "Discharge until the battery reaches this state of charge.",
                     "放电到该电量百分比为止。")}>
@@ -2473,7 +2559,8 @@ function _hmTouRegister(litElement) {
                       <input type="number" min="10" max="100" step="1" .value=${seg.sl}
                         @change=${(e) => this._setSegment(day, index, "sl", Number(e.target.value))}/><b>%</b>
                     </span>
-                  </label>
+                  </label>` : ""}
+                  ${shows("pd") ? html`
                   <label class="nfl dis" title=${this._t(
                     "Discharging power for this segment.",
                     "该时段的放电功率。")}>
@@ -2482,7 +2569,7 @@ function _hmTouRegister(litElement) {
                       <input type="number" min="100" step="10" .value=${seg.pd}
                         @change=${(e) => this._setSegment(day, index, "pd", Number(e.target.value))}/><b>W</b>
                     </span>
-                  </label>
+                  </label>` : ""}
                 </span>
                 <button class="icon-btn" title=${this._t("Remove this segment", "删除该时段")}
                   @click=${() => this._removeSegment(day, index)}>✕</button>

@@ -27,6 +27,7 @@ from homeassistant.helpers.selector import (
 from . import mqtt_util
 from .const import (
     CONF_DEV_ID,
+    DOMAIN,
     EMS_MODES,
     T_EMS_MODE_CMD,
     T_REBOOT,
@@ -307,11 +308,31 @@ class HoymilesOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         if user_input is not None:
-            await mqtt_util.async_publish(
-                self.hass,
-                mqtt_util.topic(T_EMS_MODE_CMD, self._dev_id),
-                str(user_input["mode"]),
-            )
+            mode = str(user_input["mode"])
+            future = None
+            for value in self.hass.data.get(DOMAIN, {}).values():
+                if not isinstance(value, dict) or value.get("dev_id") != self._dev_id:
+                    continue
+                coordinator = value.get("coordinator")
+                if coordinator is not None:
+                    # V0.6.9 §9: register the transaction before publishing so
+                    # the ack can commit the mode; the command echo is our own.
+                    future = coordinator.note_ems_mode_command(mode, source="options")
+                break
+            try:
+                await mqtt_util.async_publish(
+                    self.hass,
+                    mqtt_util.topic(T_EMS_MODE_CMD, self._dev_id),
+                    mode,
+                )
+            except Exception:
+                for value in self.hass.data.get(DOMAIN, {}).values():
+                    if isinstance(value, dict) and value.get("dev_id") == self._dev_id:
+                        coordinator = value.get("coordinator")
+                        if coordinator is not None and future is not None:
+                            coordinator.abort_ems_mode_command(future)
+                        break
+                raise
             return self.async_create_entry(title="", data={})
 
         return self.async_show_form(

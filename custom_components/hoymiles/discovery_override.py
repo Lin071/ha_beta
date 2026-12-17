@@ -78,11 +78,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Final
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.storage import Store
+from homeassistant.util import slugify
 
 from . import mqtt_util
 from .const import (
@@ -152,6 +155,13 @@ CAP_BURST_S: Final = 6.0
 # the window is generous while still being short enough that a guard left behind
 # by a broker that does not echo can never swallow the device's next publish.
 OWN_PUBLISH_GRACE_SECONDS: float = 10.0
+
+# How long to wait before renaming a device's collapsed number entities.  The
+# discovery payload is handled in the event loop while the entity itself is added
+# by the MQTT platform a moment later, so the registry has nothing to find until
+# then.  A miss is not fatal: the device republishes its config on every
+# reconnect, and the rename runs again (it is a no-op once done).
+NUMBER_MIGRATE_DELAY: Final = 5.0
 
 # Discovery objects whose firmware entity is replaced by integration entities.
 #
@@ -242,9 +252,10 @@ def _filter_ems_options(payload: dict[str, Any], allowed: tuple[str, ...],
                         full: list[str]) -> bool:
     """Narrow the EMS picker to the modes this role may select.
 
-    ``full`` is the option list the firmware published before any filtering, so
-    leaving ``slave`` restores every mode instead of only re-adding the ones the
-    previous pass kept.
+    ``full`` is the raw option list of the **current** firmware payload (before
+    any role filtering), so leaving ``slave`` restores the modes that payload
+    announced instead of only re-adding the ones the previous pass kept.  An
+    option absent from that list is never added back.
     """
     options = payload.get("options")
     if not isinstance(options, list) or not options:
@@ -305,17 +316,49 @@ def _patch_phase_output(dev_id: str, payload: dict[str, Any]) -> bool:
     # setpoint above the real ceiling.  Remember it before the early return, so
     # the band is recorded even when the payload needs no other repair.
     _remember_phase_band(dev_id, payload)
-    if payload.get("command_template"):
-        return False
-
-    payload["command_template"] = PHASE_COMMAND_TEMPLATE
-    return True
+    changed = False
+    # Same collapsed-entity problem as the other two power numbers, see
+    # `_patch_object_id`.
+    if payload.get("object_id") != "phase_output_power":
+        payload["object_id"] = "phase_output_power"
+        changed = True
+    if not payload.get("command_template"):
+        payload["command_template"] = PHASE_COMMAND_TEMPLATE
+        changed = True
+    return changed
 
 
 def _patch_plain(dev_id: str, payload: dict[str, Any]) -> bool:
     """No functional change, only availability is added."""
     del dev_id, payload
     return False
+
+
+def _patch_object_id(object_id: str) -> PatchFn:
+    """Pin the entity id stem HA derives its suggested ``entity_id`` from.
+
+    The firmware's three power numbers are all *named* after the device
+    ("Output Power", "Power Control", ...), so on a unit that published them in
+    an unlucky order HA collapsed their ids to ``number.<dev>``,
+    ``number.<dev>_2`` and so on - and the card then had to guess which is
+    which by position, which it got wrong on MSA-280020241230 (base =
+    output_power, ``_2`` = power_ctrl).  ``object_id`` is the official MQTT
+    discovery way to say what the id should be; the frontend still falls back to
+    the advertised range for devices whose registry entry predates this.
+
+    Only *newly created* entities are affected: HA never renames an existing
+    registry entry from a discovery change, which is why
+    :func:`migrate_collapsed_number_ids` exists.
+    """
+
+    def _patch(dev_id: str, payload: dict[str, Any]) -> bool:
+        del dev_id
+        if payload.get("object_id") == object_id:
+            return False
+        payload["object_id"] = object_id
+        return True
+
+    return _patch
 
 
 def _patch_availability(dev_id: str, payload: dict[str, Any]) -> bool:
@@ -470,8 +513,8 @@ def _managed_patches(dev_id: str) -> dict[str, PatchFn]:
         f"sensor/{dev_id}/soc": _patch_measurement,
         f"sensor/{dev_id}/bat_p": _patch_measurement,
         f"number/{dev_id}/phase_output_power": _patch_phase_output,
-        f"number/{dev_id}/power_ctrl": _patch_plain,
-        f"number/{dev_id}/output_power": _patch_plain,
+        f"number/{dev_id}/power_ctrl": _patch_object_id("power_ctrl"),
+        f"number/{dev_id}/output_power": _patch_object_id("output_power"),
         f"button/{dev_id}/reboot": _patch_plain,
         # V0.6.4 scalar controls.  Their payloads are already correct (scalar,
         # or a state template pointing at the state event), so they only need
@@ -486,6 +529,58 @@ def _removed_objects(dev_id: str) -> frozenset[str]:
     """Discovery object paths that are stale and must be deleted."""
     stale = list(LEGACY_DISCOVERY_OBJECTS) + list(SUPERSEDED_DISCOVERY_OBJECTS)
     return frozenset(obj.format(dev_id=dev_id) for obj in stale)
+
+
+# The firmware's three power numbers, keyed by the object id this module pins on
+# their discovery payload.  Their registry ``unique_id`` is ``<dev>_<key>``.
+COLLAPSED_NUMBER_KEYS: Final = ("output_power", "power_ctrl", "phase_output_power")
+
+
+@callback
+def migrate_collapsed_number_ids(hass: HomeAssistant, dev_id: str) -> list[str]:
+    """Give a device's *collapsed* power numbers their proper entity ids.
+
+    HA names these three after the device ("Output Power", "Power Control", ...),
+    so a unit that published them in an unlucky order ended up with
+    ``number.<dev>`` / ``number.<dev>_2`` / ``number.<dev>_3`` and nothing in the
+    id says which is which - the card had to guess by position and guessed wrong
+    on MSA-280020241230 (base = output_power, ``_2`` = power_ctrl).
+
+    ``object_id`` in the discovery payload only decides what a **new** entity is
+    called; HA never renames an existing registry entry from a discovery change.
+    So the collapsed ids are renamed here, and *only* those: a unit that already
+    has ``number.<dev>_output_power`` is left untouched, because renaming a
+    working id would break every dashboard and automation pointing at it.
+
+    Returns the ids that were renamed (mostly for the log line).
+    """
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        registry = er.async_get(hass)
+    except Exception:  # noqa: BLE001 - a rename must never break setup
+        _LOGGER.debug("Entity registry unavailable", exc_info=True)
+        return []
+
+    base = f"number.{slugify(dev_id)}"
+    collapsed = re.compile(rf"^{re.escape(base)}(_\d{{1,2}})?$")
+    renamed: list[str] = []
+    for key in COLLAPSED_NUMBER_KEYS:
+        entity_id = registry.async_get_entity_id("number", "mqtt", f"{dev_id}_{key}")
+        if not entity_id or not collapsed.match(entity_id):
+            continue
+        target = f"{base}_{key}"
+        if target == entity_id or registry.async_get(target) is not None:
+            continue
+        try:
+            registry.async_update_entity(entity_id, new_entity_id=target)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Unable to rename %s to %s", entity_id, target, exc_info=True)
+            continue
+        renamed.append(f"{entity_id} -> {target}")
+    if renamed:
+        _LOGGER.info("Renamed collapsed number entities on %s: %s", dev_id, ", ".join(renamed))
+    return renamed
 
 
 def _object_path(topic: str) -> str | None:
@@ -536,10 +631,19 @@ class FirmwareDiscoveryPatcher:
         self._attrs_at: float | None = None
         self._capability_epoch = 0
         self._capability_ready = False
+        # Incremented only when the unit describes itself again (a live
+        # ``attributes`` message).  Unlike ``_capability_epoch`` this does not
+        # move for an ordinary fresh config, so the card can tell a profile
+        # reset (which invalidates a pending mode command) from a config that
+        # merely arrived again.
+        self._profile_epoch = 0
         # Deadline by which the next *live* delivery on a topic is expected to be
         # the echo of a payload this class published.  Consumed on first match, so
         # one publish can absorb at most one echo - see `_is_own_publish`.
         self._own_publishes: dict[str, float] = {}
+        # Pending rename of the collapsed power numbers, see
+        # `migrate_collapsed_number_ids`.
+        self._migrate_task: asyncio.Task[None] | None = None
         # The role the device reports (§32 ``role``), set by the coordinator.
         # ``None`` leaves every role dependent choice wide open, which is the safe
         # direction right after a restart.
@@ -548,10 +652,29 @@ class FirmwareDiscoveryPatcher:
         # change can re-run the role filters without waiting for the firmware to
         # republish its config.
         self._payloads: dict[str, dict[str, Any]] = {}
-        # The EMS option list **before** any role filtering.  Filtering is
-        # lossy, so it has to be applied to the original list every time - a
-        # slave that is promoted again must get all five modes back.
-        self._ems_options_full: list[str] = []
+        # The option list of the **latest** firmware ``ems_mode/config`` payload,
+        # before any role filtering.  Filtering is lossy, so it is applied to
+        # this original list every time - a unit that changes role gets the
+        # modes of the new role back without the firmware republishing.  It is
+        # deliberately *not* a historical maximum: options the unit stopped
+        # announcing must disappear (see ``_filter_ems_options``).
+        #
+        # ``retained`` discovery replays are often not firmware payloads but the
+        # role-filtered copies this class published (retained) on the previous
+        # run.  Reading such a copy back as "raw" loses e.g. ``fine_ctrl`` on a
+        # master for ever.  The raw list and the role it was filtered for are
+        # therefore persisted separately; a retained replay equal to what this
+        # class would have published from that raw list is recognised as our own
+        # copy and does not overwrite it.
+        self._ems_options_store = Store(hass, 1, f"{DOMAIN}.ems_options_{dev_id}")
+        self._ems_options_raw: list[str] = []
+        self._ems_options_seen = False
+        # Monotonic time of the last **live** firmware config (None for a
+        # retained replay).  A live ``attributes`` message starts a new profile;
+        # an option list older than that burst no longer proves anything.
+        self._ems_options_at: float | None = None
+        self._ems_options_saved_role: str | None = None
+        self._ems_rebuild_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------
     # capabilities
@@ -570,6 +693,46 @@ class FirmwareDiscoveryPatcher:
     def capability_ready(self) -> bool:
         """Has the unit described itself yet (``attributes`` received)?"""
         return self._capability_ready
+
+    @property
+    def profile_epoch(self) -> int:
+        """How often the unit described itself again (live ``attributes``)."""
+        return self._profile_epoch
+
+    @property
+    def ems_modes_announced(self) -> tuple[str, ...] | None:
+        """Modes the newest ``ems_mode/config`` announces for this role.
+
+        The answer follows the same profile clock as ``card_capabilities``:
+
+        * ``None`` - no config has arrived yet, or a live ``attributes`` message
+          opened a new profile and the fresh config is still within the burst
+          window.  Callers must wait rather than publish or stop.
+        * ``()`` - the profile was reset and no fresh config arrived in time, or
+          the fresh config/role filter leaves no announced mode.  Nothing is
+          allowed.
+        * non-empty tuple - the modes the current profile really announces for
+          this role.
+
+        Keeping this tied to the profile is what makes the rule generic: a mode
+        the unit stopped announcing - whatever the mode is called - ends its
+        lease without naming any mode or lease kind.
+        """
+        if not self._ems_options_seen:
+            return None
+        if self._attrs_at is not None:
+            fresh = (
+                self._ems_options_at is not None
+                and self._ems_options_at >= self._attrs_at - CAP_BURST_S
+            )
+            if not fresh:
+                # A burst is still arriving: wait.  Once it had time to arrive
+                # and did not, the old profile's list is no evidence at all.
+                if time.monotonic() - self._attrs_at < CAP_BURST_S:
+                    return None
+                return ()
+        allowed = ems_modes_for_role(self._role)
+        return tuple(option for option in self._ems_options_raw if option in allowed)
 
     @property
     def card_capabilities(self) -> frozenset[str]:
@@ -691,12 +854,28 @@ class FirmwareDiscoveryPatcher:
 
         self._attrs_at = time.monotonic()
         self._capability_epoch += 1
+        self._profile_epoch += 1
         _LOGGER.debug(
             "Capabilities of %s reset: the unit described itself", self.dev_id
         )
         snapshot = frozenset(self._capabilities)
         for listener in list(self._capability_listeners):
             listener(snapshot)
+
+        # Give the new profile its full burst window.  If no fresh EMS config
+        # arrives by then, ``ems_modes_announced`` becomes empty and the lease
+        # check is woken up once to stop what the new profile no longer offers.
+        if self._ems_rebuild_task is not None and not self._ems_rebuild_task.done():
+            self._ems_rebuild_task.cancel()
+
+        async def _after_burst() -> None:
+            try:
+                await asyncio.sleep(CAP_BURST_S + 0.5)
+            except asyncio.CancelledError:
+                return
+            self._notify_lease_modes_changed()
+
+        self._ems_rebuild_task = self.hass.async_create_task(_after_burst())
 
     @callback
     def _on_group_meta_message(self, msg: Any) -> None:
@@ -722,6 +901,21 @@ class FirmwareDiscoveryPatcher:
         if mqtt_util.mqtt is None:  # pragma: no cover - mqtt is a dependency
             _LOGGER.warning("MQTT integration unavailable, discovery patching disabled")
             return
+
+        # Load the raw EMS option list before the retained discovery replay
+        # arrives, so that replay can be recognised as our own patched copy.
+        try:
+            stored = await self._ems_options_store.async_load()
+        except Exception:  # noqa: BLE001 - storage must never block setup
+            stored = None
+            _LOGGER.debug("Unable to load EMS options for %s", self.dev_id, exc_info=True)
+        if isinstance(stored, dict):
+            raw = stored.get("raw")
+            if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+                self._ems_options_raw = list(raw)
+                self._ems_options_seen = True
+                role = stored.get("role")
+                self._ems_options_saved_role = role if isinstance(role, str) else None
 
         for pattern in FIRMWARE_DISCOVERY_TOPICS:
             topic = pattern.format(dev_id=self.dev_id)
@@ -750,6 +944,9 @@ class FirmwareDiscoveryPatcher:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        if self._ems_rebuild_task is not None and not self._ems_rebuild_task.done():
+            self._ems_rebuild_task.cancel()
+        self._ems_rebuild_task = None
 
     @callback
     def _is_own_publish(self, topic: str) -> bool:
@@ -773,6 +970,25 @@ class FirmwareDiscoveryPatcher:
     def _mark_own_publish(self, topic: str) -> None:
         """Remember that the next live delivery on ``topic`` is ours."""
         self._own_publishes[topic] = time.monotonic() + OWN_PUBLISH_GRACE_SECONDS
+
+    @callback
+    def _schedule_number_migration(self) -> None:
+        """Rename the collapsed power numbers, once per burst.
+
+        The three discovery payloads arrive together, so the flag keeps them from
+        queueing three passes over the registry.
+        """
+        if self._migrate_task is not None and not self._migrate_task.done():
+            return
+        self._migrate_task = self.hass.async_create_task(self._async_migrate_numbers())
+
+    async def _async_migrate_numbers(self) -> None:
+        # Discovery is handled in the event loop but the entity is added by the
+        # platform a moment later, so looking it up immediately would find
+        # nothing.  The payload is republished on every reconnect, so a miss here
+        # is retried by the device itself, not lost.
+        await asyncio.sleep(NUMBER_MIGRATE_DELAY)
+        migrate_collapsed_number_ids(self.hass, self.dev_id)
 
     @callback
     def _on_discovery_message(self, msg: Any) -> None:
@@ -836,11 +1052,18 @@ class FirmwareDiscoveryPatcher:
         changed = _patch_role_availability(self.dev_id, path, payload) or changed
         # The EMS picker stays available on a slave; its *options* are narrowed
         # to the modes that role may actually select.
+        if path == f"select/{self.dev_id}/ems_mode":
+            self._remember_ems_options(payload, retained)
         changed = self._apply_role_filters(path, payload) or changed
 
         # Remember what this build would publish, so a later role change can
         # rewrite the payload without waiting for the firmware to repeat it.
         self._payloads[msg.topic] = dict(payload)
+
+        if path.rsplit("/", 1)[-1] in COLLAPSED_NUMBER_KEYS:
+            # `object_id` only names *new* entities, so a unit that already
+            # collapsed its power numbers needs the one-off rename below.
+            self._schedule_number_migration()
 
         if not changed:
             # Already compliant, or this is the echo of our own correction.
@@ -875,21 +1098,95 @@ class FirmwareDiscoveryPatcher:
             self._payloads[topic] = payload
             rendered = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
             self.hass.async_create_task(self._async_republish(topic, rendered))
+        # Remember which role produced the retained patched copy, so a restart
+        # can tell it apart from a fresh firmware payload.
+        if self._ems_options_seen:
+            self._schedule_save_ems_options()
+
+    @callback
+    def _notify_lease_modes_changed(self) -> None:
+        """Wake the coordinator so leases are re-checked against the profile."""
+        domain_data = self.hass.data.get(DOMAIN, {})
+        if not isinstance(domain_data, dict):
+            return
+        for entry in domain_data.values():
+            if not isinstance(entry, dict) or entry.get("dev_id") != self.dev_id:
+                continue
+            coordinator = entry.get("coordinator")
+            scheduler = getattr(coordinator, "schedule_lease_revalidation", None)
+            if callable(scheduler):
+                scheduler()
+            return
+
+    @callback
+    def _schedule_save_ems_options(self) -> None:
+        """Persist the raw option list and the role last used to patch it."""
+        role = self._role if self._role is not None else self._ems_options_saved_role
+        self._ems_options_saved_role = role
+        snapshot = {"raw": list(self._ems_options_raw), "role": role}
+
+        async def _save() -> None:
+            try:
+                await self._ems_options_store.async_save(snapshot)
+            except Exception:  # noqa: BLE001 - persistence is best effort
+                _LOGGER.debug(
+                    "Unable to store EMS options for %s", self.dev_id, exc_info=True
+                )
+
+        self.hass.async_create_task(_save())
+
+    @callback
+    def _remember_ems_options(self, payload: dict[str, Any], retained: bool) -> None:
+        """Remember the raw option list of the newest ``ems_mode/config``.
+
+        Only the latest payload counts.  Keeping the widest list ever seen made
+        a mode the unit had stopped announcing impossible to remove: the role
+        filter rebuilt it from that history and republished it retained, so
+        Home Assistant kept offering e.g. ``mqtt_ctrl`` although the unit no
+        longer published ``power_ctrl`` (and so no longer implemented it).
+
+        A retained replay that equals this class's own role-filtered output is
+        our previous correction, not firmware evidence, and must not shrink the
+        raw list (a master's retained list has no ``fine_ctrl``; reading it back
+        as raw would make promotion back to single lose that mode for ever).
+        """
+        options = payload.get("options")
+        if not isinstance(options, list):
+            return
+        raw = [str(option) for option in options]
+        if retained and self._ems_options_seen:
+            saved_role = self._ems_options_saved_role
+            if saved_role is not None:
+                allowed = ems_modes_for_role(saved_role)
+                patched = [option for option in self._ems_options_raw if option in allowed]
+                if raw == patched:
+                    return
+        changed = (not self._ems_options_seen) or raw != self._ems_options_raw
+        self._ems_options_raw = raw
+        self._ems_options_seen = True
+        if not retained:
+            self._ems_options_at = time.monotonic()
+        else:
+            # A changed retained replay is the firmware's stored payload after
+            # an offline change, not a live publication.
+            self._ems_options_at = None
+        self._schedule_save_ems_options()
+        if changed or not retained:
+            self._notify_lease_modes_changed()
 
     def _apply_role_filters(self, path: str, payload: dict[str, Any]) -> bool:
         """Apply the role rules that are not expressed as availability."""
         if path != f"select/{self.dev_id}/ems_mode":
             return False
 
-        options = payload.get("options")
-        if isinstance(options, list):
-            # Keep the widest list ever seen: filtering is lossy, and a promoted
-            # unit has to get the modes back.
-            if len(options) > len(self._ems_options_full):
-                self._ems_options_full = [str(option) for option in options]
+        source = self._ems_options_raw
+        if not self._ems_options_seen:
+            options = payload.get("options")
+            if isinstance(options, list):
+                source = [str(option) for option in options]
 
         allowed = ems_modes_for_role(self._role)
-        return _filter_ems_options(payload, allowed, self._ems_options_full)
+        return _filter_ems_options(payload, allowed, source)
 
     @callback
     def _maybe_backfill_model(self, payload: dict[str, Any]) -> None:
@@ -990,4 +1287,5 @@ __all__ = [
     "PHASE_COMMAND_TEMPLATE",
     "SUPERSEDED_DISCOVERY_OBJECTS",
     "FirmwareDiscoveryPatcher",
+    "migrate_collapsed_number_ids",
 ]

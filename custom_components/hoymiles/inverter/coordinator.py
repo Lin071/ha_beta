@@ -11,10 +11,13 @@ import json
 import logging
 import time
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_point_in_time,
     async_track_time_interval,
 )
@@ -26,7 +29,10 @@ from .const import (
     AVAILABILITY_STARTUP_GRACE_SECONDS,
     AVAILABILITY_WATCHDOG_SECONDS,
     DOMAIN,
+    EMS_MODE_ACK_TIMEOUT_SECONDS,
     EMS_MODE_ECHO_GUARD_SECONDS,
+    EMS_MODE_GENERAL,
+    EMS_MODE_MQTT_CTRL,
     EMS_MODES,
     PAYLOAD_AVAILABLE,
     PAYLOAD_NOT_AVAILABLE,
@@ -50,6 +56,7 @@ from .const import (
     T_ATTRIBUTES,
     T_AVAILABILITY,
     T_DEVICE_STATE,
+    T_EMS_MODE_ACK,
     T_EMS_MODE_CMD,
     T_EMS_MODE_STATE,
     T_EVENT_STATE,
@@ -154,6 +161,15 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the state topic of the firmware's (otherwise optimistic) select.
         self._ems_mode_state: str | None = None
         self._ems_mode_command_time = 0.0
+        # V0.6.9 §9: one in-flight mode command waiting for ``ems_mode/ack``.
+        self._ems_mode_pending: dict[str, Any] | None = None
+        self._ems_mode_pending_cancel: Any = None
+        self._ems_mode_tx_seq = 0
+        self._ems_mode_tx_last: dict[str, Any] | None = None
+        # (mode, monotonic) of a command published by this integration
+        # (service / options flow); its broker echo must not start a second
+        # pending transaction.
+        self._ems_mode_own_command: tuple[str, float] | None = None
         self._unsubscribes: list[Any] = []
         self._last_seen: dict[str, float] = {}
         # When setup finished, so the ``None`` verdict below can expire.
@@ -418,6 +434,50 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if isinstance(mode, str) and mode:
                 return mode
         return None
+
+    @property
+    def ems_mode_current(self) -> str | None:
+        """The confirmed EMS mode (kept separate from the pending command)."""
+        return self.ems_mode
+
+    @property
+    def ems_mode_tx(self) -> dict[str, Any]:
+        """The in-flight / last EMS mode command transaction (V0.6.9 §9)."""
+        pending = self._ems_mode_pending
+        if pending is not None:
+            return {
+                "seq": pending["seq"],
+                "state": "pending",
+                "ok": False,
+                "mode": pending["mode"],
+                "previous": pending["previous"],
+                "status": None,
+                "err_msg": None,
+                "timeout_s": EMS_MODE_ACK_TIMEOUT_SECONDS,
+            }
+        if self._ems_mode_tx_last is not None:
+            return dict(self._ems_mode_tx_last)
+        return {
+            "seq": self._ems_mode_tx_seq,
+            "state": "idle",
+            "ok": False,
+            "mode": None,
+            "previous": None,
+            "status": None,
+            "err_msg": None,
+        }
+
+    def require_ems_mode(self, mode: str) -> None:
+        """Refuse modes HiFlow / HiFlow Pro do not support (V0.6.9 §7/§8)."""
+        if mode in (EMS_MODE_GENERAL, EMS_MODE_MQTT_CTRL):
+            return
+        raise HomeAssistantError(
+            f"EMS 模式 {mode} 在 {self.device_model or 'HiFlow'} 上不可用"
+            "（仅支持 general / mqtt_ctrl），命令未下发。"
+            f" / EMS mode '{mode}' is not supported on "
+            f"{self.device_model or 'HiFlow'} (only general / mqtt_ctrl); "
+            "nothing was sent."
+        )
 
     @property
     def role(self) -> str | None:
@@ -1047,6 +1107,16 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         )
 
+        # Protocol V0.6.9 §9: the device answers every mode command here.
+        self._unsubscribes.append(
+            await mqtt_util.mqtt.async_subscribe(
+                self.hass,
+                mqtt_util.topic(T_EMS_MODE_ACK, self.dev_id),
+                self._handle_ems_mode_ack,
+                1,
+            )
+        )
+
         self._unsubscribes.append(
             async_track_time_interval(
                 self.hass,
@@ -1064,6 +1134,7 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_shutdown(self) -> None:
         """Cancel all subscriptions and leave a usable retained state."""
+        self._cancel_ems_mode_pending()
         for unsub in self._unsubscribes:
             unsub()
         self._unsubscribes.clear()
@@ -1172,21 +1243,246 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # EMS mode select state (protocol §3 / §12)
     # ------------------------------------------------------------------
     @callback
+    def _clear_ems_mode_pending_timer(self) -> None:
+        cancel = self._ems_mode_pending_cancel
+        self._ems_mode_pending_cancel = None
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:  # noqa: BLE001 - timer may already be gone
+                pass
+
+    @callback
+    def _finish_ems_mode_tx(
+        self,
+        pending: dict[str, Any],
+        *,
+        state: str,
+        status: int | None,
+        err_msg: str,
+    ) -> dict[str, Any]:
+        if self._ems_mode_pending is pending:
+            self._ems_mode_pending = None
+        self._clear_ems_mode_pending_timer()
+        result = {
+            "seq": pending["seq"],
+            "state": state,
+            "ok": state == "ok",
+            "mode": pending["mode"],
+            "previous": pending["previous"],
+            "status": status,
+            "err_msg": err_msg,
+            "timeout": state == "timeout",
+            "at": dt_util.utcnow().isoformat(),
+        }
+        self._ems_mode_tx_last = result
+        future = pending.get("future")
+        if isinstance(future, asyncio.Future) and not future.done():
+            future.set_result(dict(result))
+        return result
+
+    @callback
+    def _cancel_ems_mode_pending(self) -> None:
+        pending = self._ems_mode_pending
+        if pending is None:
+            self._clear_ems_mode_pending_timer()
+            return
+        self._finish_ems_mode_tx(
+            pending,
+            state="error",
+            status=None,
+            err_msg="cancelled",
+        )
+
+    @callback
+    def abort_ems_mode_command(self, future: asyncio.Future[dict[str, Any]] | None = None) -> None:
+        pending = self._ems_mode_pending
+        if pending is None:
+            return
+        if future is not None and pending.get("future") is not future:
+            return
+        self._finish_ems_mode_tx(
+            pending,
+            state="error",
+            status=None,
+            err_msg="publish failed",
+        )
+
+    @callback
+    def note_ems_mode_command(
+        self,
+        mode: str,
+        *,
+        source: str = "mqtt",
+    ) -> asyncio.Future[dict[str, Any]] | None:
+        """Start waiting for ``ems_mode/ack`` for one command (V0.6.9 §9)."""
+        if mode not in EMS_MODES:
+            return None
+        if source != "mqtt":
+            self._ems_mode_own_command = (mode, time.monotonic())
+        pending = self._ems_mode_pending
+        if pending is not None and pending.get("mode") == mode:
+            return pending.get("future")
+        if pending is not None:
+            self._finish_ems_mode_tx(
+                pending,
+                state="error",
+                status=None,
+                err_msg="superseded by a newer mode command",
+            )
+            _LOGGER.info(
+                "EMS mode command %s for %s superseded before acknowledgement",
+                pending["mode"],
+                self.dev_id,
+            )
+        previous = self.ems_mode
+        self._ems_mode_tx_seq += 1
+        seq = self._ems_mode_tx_seq
+        future: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
+        self._ems_mode_pending = {
+            "seq": seq,
+            "mode": mode,
+            "previous": previous,
+            "started": time.monotonic(),
+            "source": source,
+            "future": future,
+        }
+        self._ems_mode_command_time = time.monotonic()
+        self._ems_mode_pending_cancel = async_call_later(
+            self.hass,
+            EMS_MODE_ACK_TIMEOUT_SECONDS,
+            partial(self._ems_mode_ack_timeout, seq),
+        )
+        _LOGGER.debug(
+            "EMS mode command %s for %s sent (%s); waiting %s s for ack",
+            mode,
+            self.dev_id,
+            source,
+            EMS_MODE_ACK_TIMEOUT_SECONDS,
+        )
+        return future
+
+    async def _ems_mode_ack_timeout(self, seq: int, _now: Any = None) -> None:
+        """Timeout callback; runs on the event loop like the ack path."""
+        pending = self._ems_mode_pending
+        if pending is None or pending.get("seq") != seq:
+            return
+        self._ems_mode_pending_cancel = None
+        target = pending["mode"]
+        # No answer is not a rejection: keep the requested mode selected.
+        self._ems_mode_state = target
+        self._finish_ems_mode_tx(
+            pending,
+            state="timeout",
+            status=None,
+            err_msg="",
+        )
+        _LOGGER.warning(
+            "EMS mode command %s for %s timed out after %s s without ems_mode/ack; "
+            "keeping the requested mode",
+            target,
+            self.dev_id,
+            EMS_MODE_ACK_TIMEOUT_SECONDS,
+        )
+        await self._async_publish_ems_mode_state(target)
+
+    @callback
     def _handle_ems_mode_command(self, msg: Any) -> None:
-        """Echo a commanded EMS mode onto the select's state topic."""
-        mode = mqtt_util.payload_to_text(msg.payload)
-        if mode is None:
+        """Observe a commanded EMS mode; the ack decides the outcome."""
+        text = mqtt_util.payload_to_text(msg.payload)
+        if text is None:
+            return
+        if getattr(msg, "retain", False):
+            _LOGGER.debug(
+                "Ignoring retained EMS mode command %r for %s", text, self.dev_id
+            )
             return
 
-        mode = mode.strip('"')
+        mode = text.strip('"')
         if mode not in EMS_MODES:
             return
 
-        self._ems_mode_command_time = time.monotonic()
-        if mode == self._ems_mode_state:
+        own = self._ems_mode_own_command
+        if own is not None and own[0] == mode and time.monotonic() - own[1] < 5.0:
+            _LOGGER.debug(
+                "Ignoring own EMS mode command echo %r for %s", mode, self.dev_id
+            )
             return
 
-        self.hass.async_create_task(self._async_publish_ems_mode_state(mode))
+        self.note_ems_mode_command(mode, source="mqtt")
+
+    @callback
+    def _handle_ems_mode_ack(self, msg: Any) -> None:
+        """Apply the device's answer to the in-flight mode command (§9)."""
+        if getattr(msg, "retain", False):
+            _LOGGER.debug("Ignoring retained EMS mode ack for %s", self.dev_id)
+            return
+        text = mqtt_util.payload_to_text(msg.payload)
+        if text is None:
+            return
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Ignoring non-JSON EMS mode ack for %s: %s", self.dev_id, text
+            )
+            return
+        if not isinstance(payload, dict):
+            return
+        try:
+            status = int(payload.get("status"))
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Ignoring EMS mode ack without a numeric status for %s: %s",
+                self.dev_id,
+                text,
+            )
+            return
+        err_msg = payload.get("err_msg")
+        err_msg = "" if err_msg is None else str(err_msg)
+
+        pending = self._ems_mode_pending
+        if pending is None:
+            _LOGGER.debug(
+                "EMS mode ack for %s with no pending command: status=%s err_msg=%s",
+                self.dev_id,
+                status,
+                err_msg,
+            )
+            return
+
+        target = pending["mode"]
+        if status == 0:
+            self._ems_mode_state = target
+            self._finish_ems_mode_tx(
+                pending,
+                state="ok",
+                status=status,
+                err_msg=err_msg or "success",
+            )
+            _LOGGER.info(
+                "EMS mode command %s for %s acknowledged (status=0)", target, self.dev_id
+            )
+            self.hass.async_create_task(self._async_publish_ems_mode_state(target))
+            return
+
+        # Explicit rejection: keep the previously confirmed mode and report
+        # the device's message.  No rollback command is published.
+        self._finish_ems_mode_tx(
+            pending,
+            state="error",
+            status=status,
+            err_msg=err_msg or f"status {status}",
+        )
+        _LOGGER.warning(
+            "EMS mode command %s for %s rejected by device: status=%s err_msg=%s; "
+            "keeping %s",
+            target,
+            self.dev_id,
+            status,
+            err_msg,
+            pending["previous"],
+        )
 
     async def _async_sync_ems_mode_state(self, mode: str) -> None:
         """Follow the mode the device actually reports in system/state."""

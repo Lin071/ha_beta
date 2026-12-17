@@ -47,6 +47,7 @@ from .dashboard import (
     async_create_device_dashboard,
     async_set_system_view,
     async_upgrade_dashboard_template,
+    log_entity_rename,
 )
 from .discovery_override import FirmwareDiscoveryPatcher
 from .power_repeat import get_manager as get_repeat_manager
@@ -129,6 +130,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "dev_id": dev_id,
     }
 
+    # Diagnostics recorder: a bounded MQTT log (time + topic + JSON payload)
+    # and the summary data behind the Diagnostics page.  It runs on a separate
+    # MQTT connection and never stands in the way of the integration's own
+    # subscriptions; a failure here only means the page has no history.
+    try:
+        from .diag_log import async_setup_diagnostics  # noqa: PLC0415
+
+        recorder = await async_setup_diagnostics(hass)
+        await recorder.async_register_device(dev_id)
+    except Exception:  # noqa: BLE001 - diagnostics is optional
+        _LOGGER.debug("Diagnostics recorder unavailable", exc_info=True)
+
     # Both subscriptions above are in place, so the unit's answer to the online
     # notice lands on a listener instead of bouncing off an unsubscribed topic.
     # It is what makes the Control page rebuild itself on a fresh install: the
@@ -147,6 +160,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # http_api.py.
     await async_register_http_api(hass)
     await _async_maybe_create_dashboard(hass, entry, dev_id)
+    # Debug only, and only when it applies: says that this device's entities were
+    # renamed (area assignment / manual rename) so a "card is empty" report can
+    # be placed at once.  Runs after the platforms, when the registry is filled.
+    log_entity_rename(hass, dev_id)
     return True
 
 

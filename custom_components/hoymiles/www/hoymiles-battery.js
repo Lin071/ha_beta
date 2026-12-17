@@ -603,6 +603,39 @@ function _hmBatteryRegister() {
     return String(name).toLowerCase().replace(/[^a-z0-9]+/g, "");
   }
 
+  /**
+   * The part of an entity id after `devId`'s slug, or `null` when the id is not
+   * this device's.
+   *
+   * Not a prefix test: assigning the device to an area and accepting Home
+   * Assistant's "update entity IDs" prompt renames every entity of the device
+   * and puts the area in front of the object id
+   * (`sensor.msa_…_pv_power` -> `sensor.ke_ting_msa_…_pv_power`), so the ids no
+   * longer share one prefix.  The slug is matched on `_` boundaries, which keeps
+   * a neighbouring unit that shares the numeric SN under another prefix out.
+   */
+  function ownTail(entityId, devId, domain) {
+    const head = `${domain}.`;
+    if (typeof entityId !== "string" || !entityId.startsWith(head)) return null;
+    const objectId = entityId.slice(head.length);
+    const dev = slug(devId);
+    if (!dev) return null;
+    for (let from = 0; from <= objectId.length - dev.length;) {
+      const at = objectId.indexOf(dev, from);
+      if (at < 0) return null;
+      const end = at + dev.length;
+      const startsAtBoundary = at === 0 || objectId[at - 1] === "_";
+      const endsAtBoundary = end === objectId.length || objectId[end] === "_";
+      if (startsAtBoundary && endsAtBoundary) return objectId.slice(end);
+      from = at + 1;
+    }
+    return null;
+  }
+
+  function normTail(tail) {
+    return norm(String(tail == null ? "" : tail).replace(/_\d+$/, ""));
+  }
+
   function esc(text) {
     return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -1928,15 +1961,18 @@ function _hmBatteryRegister() {
 
       const cacheKey = `${domain}:${suffix}`;
       const dev = slug(this._dev());
-      const own = `${domain}.${dev}`;
       const cached = this._cache.get(cacheKey);
       if (cached && hass.states[cached]) {
         /* Never let a match on a **neighbouring** prefix stick: the same numeric
            SN can appear under two prefixes (a stale duplicate discovery payload
            beside the live one), and this card may render before the live one
-           arrives. */
-        if (cached.startsWith(own)
-          || !Object.keys(hass.states).some((id) => id.startsWith(own))) {
+           arrives.
+           `ownTail` rather than `startsWith(own)`: after an area rename this
+           device's entities no longer share one prefix, and a prefix test would
+           consider the cache stale on every render (and, worse, would call the
+           answer foreign while it is the right one). */
+        if (ownTail(cached, this._dev(), domain) !== null
+          || !Object.keys(hass.states).some((id) => ownTail(id, this._dev(), domain) !== null)) {
           return cached;
         }
         this._cache.delete(cacheKey);
@@ -1946,15 +1982,21 @@ function _hmBatteryRegister() {
       let found = hass.states[conventional] ? conventional : null;
 
       if (!found) {
-        // Normalized exact match on the part after `<domain>.<dev>_`, so both
+        // Normalized exact match on the tail after the device slug, so both
         // `pack1_soc` and the slugified `pack_1_soc` resolve.
-        const prefix = `${domain}.${dev}`;
         const wanted = norm(suffix);
+        let exact = null;
+        let numbered = null;
         for (const entityId of Object.keys(hass.states)) {
-          if (!entityId.startsWith(prefix)) continue;
-          if (norm(entityId.slice(prefix.length + 1)) !== wanted) continue;
-          if (!found || entityId.length < found.length) found = entityId;
+          const tail = ownTail(entityId, this._dev(), domain);
+          if (tail === null) continue;
+          if (norm(tail) === wanted) {
+            if (!exact || entityId.length < exact.length) exact = entityId;
+          } else if (normTail(tail) === wanted) {
+            if (!numbered || entityId.length < numbered.length) numbered = entityId;
+          }
         }
+        found = exact || numbered;
       }
 
       if (!found) {
@@ -1970,7 +2012,12 @@ function _hmBatteryRegister() {
         if (serial) {
           for (const entityId of Object.keys(hass.states)) {
             if (!entityId.startsWith(`${domain}.`)) continue;
-            const normed = norm(entityId);
+            /* Drop a `_2` Home Assistant appended because the id it wanted was
+               already taken - a numbered suffix is its artefact, not part of a
+               protocol key, and keeping it made the live entity invisible.  The
+               bound is 1-2 digits so a serial (`..._280024180016`) is never
+               mistaken for one. */
+            const normed = norm(entityId.replace(/_\d{1,2}$/, ""));
             const at = normed.indexOf(serial);
             if (at < 0) continue;
             if (normed.slice(at + serial.length) !== wanted) continue;

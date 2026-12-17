@@ -62,13 +62,40 @@ async def async_publish(
     *,
     qos: int = 1,
     retain: bool = False,
+    source: str | None = None,
 ) -> None:
-    """Publish a payload through the Home Assistant MQTT integration."""
+    """Publish a payload through the Home Assistant MQTT integration.
+
+    ``source`` is an optional tag for the Diagnostics page (``repeat:power_ctrl``
+    etc.).  It never changes the message on the wire.
+    """
     if mqtt is None:  # pragma: no cover
         raise RuntimeError("The MQTT integration is not available")
     text = dumps(payload)
     _remember_own(topic_str, text)
-    await mqtt.async_publish(hass, topic_str, text, qos, retain)
+    token = None
+    on_publish_result = None
+    try:
+        from .diag_log import on_publish_result as _on_result, on_publish_start
+
+        on_publish_result = _on_result
+        token = on_publish_start(hass, topic_str, text, retain=retain, source=source)
+    except Exception:  # noqa: BLE001 - diagnostics must never break a publish
+        pass
+    try:
+        await mqtt.async_publish(hass, topic_str, text, qos, retain)
+    except Exception:
+        if token is not None and on_publish_result is not None:
+            try:
+                on_publish_result(hass, token, False)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    if token is not None and on_publish_result is not None:
+        try:
+            on_publish_result(hass, token, True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------------------------------------------------------------------

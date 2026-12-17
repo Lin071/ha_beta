@@ -163,6 +163,39 @@ function _hmPackListRegister() {
     return String(name).toLowerCase().replace(/[^a-z0-9]+/g, "");
   }
 
+  /**
+   * The part of an entity id after `devId`'s slug, or `null` when the id does
+   * not belong to the device.
+   *
+   * A prefix test is not enough: assigning the device to an area and accepting
+   * Home Assistant's "update entity IDs" prompt renames every entity of the
+   * device at once and puts the area in front of the object id, so the ids no
+   * longer start with `<domain>.<slug(dev_id)>`.  The slug is matched on `_`
+   * boundaries so a neighbour that shares the numeric SN under another prefix
+   * stays out.
+   */
+  function ownTail(entityId, devId, domain) {
+    const head = `${domain}.`;
+    if (typeof entityId !== "string" || !entityId.startsWith(head)) return null;
+    const objectId = entityId.slice(head.length);
+    const dev = slug(devId);
+    if (!dev) return null;
+    for (let from = 0; from <= objectId.length - dev.length;) {
+      const at = objectId.indexOf(dev, from);
+      if (at < 0) return null;
+      const end = at + dev.length;
+      const startsAtBoundary = at === 0 || objectId[at - 1] === "_";
+      const endsAtBoundary = end === objectId.length || objectId[end] === "_";
+      if (startsAtBoundary && endsAtBoundary) return objectId.slice(end);
+      from = at + 1;
+    }
+    return null;
+  }
+
+  function normTail(tail) {
+    return norm(String(tail == null ? "" : tail).replace(/_\d+$/, ""));
+  }
+
   function num(value) {
     if (typeof value === "number") return Number.isFinite(value) ? value : 0;
     const parsed = Number(value);
@@ -278,22 +311,65 @@ function _hmPackListRegister() {
       if (!hass || !hass.states) return null;
 
       const cacheKey = `${domain}:${key}`;
+      const dev = this._dev();
       const cached = this._cache.get(cacheKey);
-      if (cached && hass.states[cached]) return cached;
+      if (cached && hass.states[cached]
+        && (ownTail(cached, dev, domain) !== null
+          || !Object.keys(hass.states).some((id) => ownTail(id, dev, domain) !== null))) {
+        /* Keep the answer only while nothing of this device is named the
+           conventional way either - otherwise this card may have cached a
+           neighbour that shares the numeric SN under another prefix before the
+           live payload arrived. */
+        return cached;
+      }
+      if (cached) this._cache.delete(cacheKey);
 
-      const prefix = `${domain}.${slug(this._dev())}`;
       const wanted = norm(key);
       let found = null;
+      let exact = null;
+      let numbered = null;
       for (const entityId of Object.keys(hass.states)) {
-        if (!entityId.startsWith(prefix)) continue;
-        if (norm(entityId.slice(prefix.length + 1)) !== wanted) continue;
-        if (!found || entityId.length < found.length) found = entityId;
+        const tail = ownTail(entityId, dev, domain);
+        if (tail === null) continue;
+        if (norm(tail) === wanted) {
+          if (!exact || entityId.length < exact.length) exact = entityId;
+        } else if (normTail(tail) === wanted) {
+          if (!numbered || entityId.length < numbered.length) numbered = entityId;
+        }
+      }
+      found = exact || numbered;
+
+      if (!found) {
+        /* The entity id may have been renamed so that the device slug no longer
+           sits right after the domain (`sensor.g3_msa_…_pack_1_soc`).  The
+           serial survives a rename, so match "after the serial, exactly this
+           suffix" - an exact tail, because a loose `endsWith` would confuse
+           `pack_1_soc` with `system_pack_1_soc`.  A `_2` Home Assistant appended
+           (the id it wanted was taken) is dropped first; the 1-2 digit bound
+           keeps a serial from being eaten. */
+        const serial = String(dev || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (serial) {
+          for (const entityId of Object.keys(hass.states)) {
+            if (!entityId.startsWith(`${domain}.`)) continue;
+            const normed = norm(entityId.replace(/_\d{1,2}$/, ""));
+            const at = normed.indexOf(serial);
+            if (at < 0) continue;
+            if (normed.slice(at + serial.length) !== wanted) continue;
+            if (!found || entityId.length < found.length) found = entityId;
+          }
+        }
       }
 
       if (!found && hass.entities) {
-        const wantUid = new Set([`${this._dev()}_${key}`, `hoymiles_${this._dev()}_${key}`]);
+        /* Only a safety net: current frontends do not expose `unique_id`, and
+           a registry entry without a state is a removed entity that must not
+           shadow the live replacement. */
+        const wantUid = new Set([`${dev}_${key}`, `hoymiles_${dev}_${key}`]);
         for (const [entityId, entry] of Object.entries(hass.entities)) {
-          if (entry && wantUid.has(entry.unique_id)) { found = entityId; break; }
+          if (entry && entry.unique_id && wantUid.has(entry.unique_id) && hass.states[entityId]) {
+            found = entityId;
+            break;
+          }
         }
       }
 

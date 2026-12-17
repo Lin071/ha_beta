@@ -213,6 +213,11 @@ async def async_setup_inverter_entry(
 
     await _async_register_frontend(hass)
     await async_setup_services(hass)
+    # The shared EMS mode status command lives in the parent WebSocket module;
+    # register it for inverter-only installations too (V0.6.9 §9 ack waiting).
+    from ..ws_api import async_register as async_register_parent_ws_api  # noqa: PLC0415
+
+    async_register_parent_ws_api(hass)
 
     # Best-effort: materialise the device's Lovelace dashboard on first setup,
     # the same way the storage family does it.  Never raises.

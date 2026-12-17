@@ -300,14 +300,37 @@ function _hmControlRegister() {
      single-unit feature, so it is not offered on a master (the system level
      modes own the setpoints there) nor on a slave.
 
-     The discovered option list is **not** narrowed - it keeps the protocol's
-     five, so a unit that changes role regains its modes without the firmware
-     republishing.  An unreported role ("" before the retained event lands)
-     keeps everything, so a page load never blanks the picker. */
+     The option list is taken from what the firmware currently announces: the
+     backend no longer widens it from a historical maximum, and this picker
+     additionally narrows it by role and by the fresh topics each mode depends
+     on (`EMS_MODE_CAPS`).  An unreported role ("" before the retained event
+     lands) keeps every announced mode. */
   const EMS_MODES_BY_ROLE = {
     master: ["general", "mqtt_ctrl", "tou_plan", "meter_ctrl"],
     single: EMS_MODES.map((mode) => mode.id),
     slave: ["general"],
+  };
+
+  /* Which freshly-published firmware topic proves that an EMS mode can really
+     be used right now.  A mode is only offered when the unit has announced it
+     in the current profile **and** every topic its controls write to has been
+     republished since the last `attributes` message:
+
+       mqtt_ctrl   `number/<dev>/power_ctrl/config`   (`power_ctrl`)
+       fine_ctrl   `homeassistant/<dev>/fine_ctrl/meta` (`fine_ctrl`)
+       meter_ctrl  `homeassistant/<dev>/meter_ctrl/meta` (`meter_ctrl`)
+       general     built in; the fresh `ems_mode/config` listing it is proof
+       tou_plan    the firmware publishes no separate discovery topic for TOU
+                   (the plan topics are commands answered on demand), so the
+                   fresh `ems_mode/config` option is the only announcement
+
+     This is checked in addition to `ems_mode` itself (the card gate). */
+  const EMS_MODE_CAPS = {
+    general: [],
+    mqtt_ctrl: ["power_ctrl"],
+    fine_ctrl: ["fine_ctrl"],
+    tou_plan: [],
+    meter_ctrl: ["meter_ctrl"],
   };
 
   const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -612,13 +635,13 @@ function _hmControlRegister() {
      progress dialog reports it as failed. The firmware is not chatty: mode
      changes in particular can take several seconds. */
   const SWITCH_CONFIRM_TIMEOUT_MS = 15000;
-  /* The unit does not apply an EMS mode change on the spot: it takes the new
-     mode on its next control cycle and only then publishes the state event, and
-     the measured delay runs up to about 100 s. A 20 s window made a working
-     command look broken, so the card no longer blocks on it - it shows the
-     requested mode as pending for this long and reconciles it from the state
-     event when it finally arrives. */
-  const EMS_CONFIRM_TIMEOUT_MS = 150000;
+  /* Protocol V0.6.9 §9: the device answers every mode command on
+     ``homeassistant/select/<dev_id>/ems_mode/ack``.  The card keeps the
+     requested mode highlighted while it waits for that answer.  An explicit
+     error status reverts to the previous mode; no answer within this timeout
+     only warns and keeps the requested mode, because silence is not a
+     rejection. */
+  const EMS_ACK_TIMEOUT_MS = 10000;
 
   /* Reboot.
 
@@ -1195,6 +1218,19 @@ function _hmControlRegister() {
     return String(name).toLowerCase().replace(/[^a-z0-9]+/g, "");
   }
 
+  /**
+   * Normalized key of a tail, ignoring a `_2` Home Assistant appended.
+   *
+   * When the entity id Home Assistant wants is already taken (two entries, two
+   * integrations, a leftover registry record) it appends `_2`, `_3` … - so the
+   * very entity this card is looking for can be `number.ke_ting_msa_…_fan_mode_2`.
+   * A numbered suffix is a Home Assistant artefact, never part of a protocol key,
+   * so it is dropped before the comparison.
+   */
+  function normTail(tail) {
+    return norm(String(tail == null ? "" : tail).replace(/_\d+$/, ""));
+  }
+
   function num(value) {
     if (typeof value === "number") return Number.isFinite(value) ? value : 0;
     const parsed = Number(value);
@@ -1321,16 +1357,24 @@ function _hmControlRegister() {
       this._vmInfo = null;
       this._vmLoading = false;
       this._vmAt = 0;
-      /* What the device says it can control **now**, as `{epoch, keys}` - or
-         `null` while the backend has no answer (an older backend, or a unit that
-         has never published its attributes topic).  `null` means "draw
-         everything", which is exactly the behaviour before this feature.
+      /* What the device says it can control **now**, as `{epoch, keys, ready}` -
+         or `null` while the backend has no usable answer (an older backend, or
+         the device is unknown).  `_capsLoaded` tells "the backend has not
+         answered yet" apart from "it answered and allowed nothing": until the
+         first answer no control is drawn (fail closed), and an empty key set
+         after the answer hides everything too.
          Re-read on a timer; the backend wipes the list every time the unit
          re-describes itself. */
       this._caps = null;
+      this._capsLoaded = false;
       this._capsAt = 0;
       this._capsBusy = false;
       this._capsSig = "";
+      /* Last live-attributes counter seen from the backend; a change means the
+         unit re-described itself and a pending mode command belongs to the old
+         profile. */
+      this._capsProfile = null;
+      this._capsRole = null;
       /* Last picker positions the backend reported (it keeps them in the
          coordinator's state snapshot, so they survive the device going quiet and
          Home Assistant replacing the select entities with `unavailable`). */
@@ -2503,8 +2547,11 @@ function _hmControlRegister() {
       /* Only a real switch between two known modes counts. Before the select
          entity has a state the mode reads "" and then arrives as whatever the
          device reports - treating that as a return to MQTT control would reset
-         the draft on every page reload. */
-      if (prev !== "mqtt_ctrl" && prev !== "general" && prev !== "tou_plan") return;
+         the draft on every page reload.  Every mode the card can be in counts as
+         "known", not just the three the power row uses: leaving `fine_ctrl` for
+         `meter_ctrl` used to skip this whole block and left the dropped lease's
+         countdown on screen. */
+      if (!EMS_MODES.some((m) => m.id === prev)) return;
 
       /* §12 / §42 are leases too, and the integration stops them the moment
          their mode is left (`coordinator._async_stop_repeat_if_needed`). Drop the
@@ -2551,6 +2598,48 @@ function _hmControlRegister() {
     }
 
     /**
+     * The part of an entity id that follows this device's slug, or `null`.
+     *
+     * "Is this entity ours" cannot be a prefix test.  Putting a device into an
+     * area and accepting Home Assistant's "update entity IDs" suggestion renames
+     * *every* entity of that device at once and prepends the area to the object
+     * id (`number.msa_…_fan_mode` -> `number.ke_ting_msa_…_fan_mode`), while the
+     * firmware's own MQTT discovery entities are frequently left alone - so one
+     * device carries both shapes at the same time.  A prefix test then sees only
+     * the untouched handful and throws the renamed majority away, which is how
+     * the fan card, the heating card and the whole per-phase / feed group
+     * vanished on a unit whose backend still announced all sixteen features.
+     *
+     * The slug is matched on `_` segment boundaries and never as a bare
+     * substring, so `msa_280024180015` cannot claim `…_2800241800150_x`, and a
+     * neighbouring unit that shares the numeric SN under a different prefix (the
+     * stale `MSA-…` discovery beside a live `LAS-…`) stays out.
+     */
+    _ownTail(entityId, domain = "number") {
+      if (typeof entityId !== "string") return null;
+      const head = `${domain}.`;
+      if (!entityId.startsWith(head)) return null;
+      const objectId = entityId.slice(head.length);
+      const dev = slug(this._dev());
+      if (!dev) return null;
+      for (let from = 0; from <= objectId.length - dev.length;) {
+        const at = objectId.indexOf(dev, from);
+        if (at < 0) return null;
+        const end = at + dev.length;
+        const startsAtBoundary = at === 0 || objectId[at - 1] === "_";
+        const endsAtBoundary = end === objectId.length || objectId[end] === "_";
+        if (startsAtBoundary && endsAtBoundary) return objectId.slice(end);
+        from = at + 1;
+      }
+      return null;
+    }
+
+    /** Does this entity id belong to the device this card is about? */
+    _isOwn(entityId, domain = "number") {
+      return this._ownTail(entityId, domain) !== null;
+    }
+
+    /**
      * Resolve an entity by protocol key.
      *
      * The firmware's MQTT discovery uses `<dev_id>_<key>` unique ids, while the
@@ -2572,11 +2661,13 @@ function _hmControlRegister() {
            `LAS-…` beside a stale `MSA-…` discovery payload), and this card may
            well render in the second or two before the live payload arrives -
            at which point the serial wide fallback below picks the neighbour and
-           the cache would keep it for ever.  Re-resolve as soon as an entity
-           under this device's own slug exists. */
-        const own = `${domain}.${slug(this._dev())}`;
-        if (cached.startsWith(own)
-          || !Object.keys(hass.states).some((id) => id.startsWith(own))) {
+           the cache would keep it for ever.  Re-resolve as soon as an entity of
+           this device exists.
+           `_isOwn` rather than a prefix test: after an area rename this device's
+           entities no longer share one prefix, and a prefix test would consider
+           the cache stale on every single render. */
+        if (this._isOwn(cached, domain)
+          || !Object.keys(hass.states).some((id) => this._isOwn(id, domain))) {
           return cached;
         }
         this._cache.delete(cacheKey);
@@ -2622,31 +2713,49 @@ function _hmControlRegister() {
            alone then picked the neighbour's entity.  That is how a **master**
            card (5 EMS modes) ended up reading the stale **slave** select and
            offering only `general` / `fine_ctrl`.
-           Entities that start with this device's own slug are authoritative; the
-           serial-wide list is only the fallback for a renamed device. */
-        const own = `${domain}.${slug(this._dev())}`;
-        const sameDevice = all.filter((entityId) => entityId.startsWith(own));
-        const candidates = sameDevice.length ? sameDevice : all;
+           Entities that belong to this device are authoritative; the
+           serial-wide list is only the fallback for a device whose entities were
+           renamed to something without the serial.  "Belong to this device" is
+           deliberately *not* a prefix test: after an area rename the integration
+           entities are prefixed (`number.ke_ting_msa_…_fan_mode`) while the
+           firmware's MQTT ones are not (`number.msa_…_output_power`), and
+           keeping only the conventional prefix threw away every renamed entity -
+           fan, heating, the per-phase groups and the feed limit all disappeared
+           even though the backend still announced them. */
+        const ownOnes = all.filter((entityId) => this._isOwn(entityId, domain));
+        const candidates = ownOnes.length ? ownOnes : all;
+        const tails = [];
+        for (const entityId of candidates) {
+          const at = entityId.indexOf(serial);
+          if (at >= 0) tails.push({ entityId, tail: entityId.slice(at + serial.length) });
+        }
         for (const alias of ENTITY_ALIASES[key] || [key]) {
           const want = norm(alias);
-          const hit = candidates.find((entityId) => {
-            const at = entityId.indexOf(serial);
-            if (at < 0) return false;
-            return norm(entityId.slice(at + serial.length)) === want;
-          });
-          if (hit) { found = hit; break; }
+          /* Exact tails first: a `_2` Home Assistant appended is a fallback, not
+             an equally good answer. */
+          const hit = tails.find((c) => norm(c.tail) === want)
+            || tails.find((c) => normTail(c.tail) === want);
+          if (hit) { found = hit.entityId; break; }
         }
       }
 
       if (!found) {
-        const prefix = `${domain}.${slug(this._dev())}`;
         const wanted = norm(key);
+        /* An exact tail wins over one that only matches after a `_2` was
+           dropped: when Home Assistant had to number the entity, the
+           unnumbered id is the live one and the numbered may be a leftover. */
+        let exact = null;
+        let numbered = null;
         for (const entityId of Object.keys(hass.states)) {
-          if (!entityId.startsWith(prefix)) continue;
-          const tail = norm(entityId.slice(prefix.length + 1));
-          if (tail !== wanted) continue;
-          if (!found || entityId.length < found.length) found = entityId;
+          const tail = this._ownTail(entityId, domain);
+          if (tail === null) continue;
+          if (norm(tail) === wanted) {
+            if (!exact || entityId.length < exact.length) exact = entityId;
+          } else if (normTail(tail) === wanted) {
+            if (!numbered || entityId.length < numbered.length) numbered = entityId;
+          }
         }
+        found = exact || numbered;
       }
 
       // The firmware's own number entities are unhelpfully named: the MQTT
@@ -2654,27 +2763,79 @@ function _hmControlRegister() {
       // phase_output_power) but HA names all three after the device, so their
       // entity ids collapse to `number.<dev>`, `number.<dev>_2`, `_3 ...` and
       // neither the friendly name nor the registry snapshot distinguishes them
-      // (HA does not expose unique_id to the frontend). They are published in a
-      // fixed order, so fall back to the index. `entities` in the card config
-      // overrides this when a deployment ever differs.
+      // (HA does not expose unique_id to the frontend).  `entities` in the card
+      // config overrides this when a deployment ever differs.
       if (!found && domain === "number") {
         const index = NUMBER_ORDER.indexOf(key);
         if (index >= 0) {
-          const base = `${domain}.${slug(this._dev())}`;
           // `number.<dev>`, `number.<dev>_2`, `number.<dev>_3`, ...
           // The device SN is numeric too, so the duplicate suffix must be short
           // (`_2`), never the SN itself (`number.<dev>_280520260806`).
+          // The tail is taken after the slug rather than after a fixed prefix,
+          // so an area-renamed `number.ke_ting_msa_…_2` is found as well.
           const numbered = Object.keys(hass.states).filter((entityId) => {
-            if (entityId === base) return true;
-            return new RegExp(`^${base.replace(/\./g, "\\.")}_\\d{1,2}$`).test(entityId);
+            const tail = this._ownTail(entityId, domain);
+            return tail !== null && /^(_\d{1,2})?$/.test(tail);
           });
           const order = (entityId) => {
-            if (entityId === base) return 0;
-            const m = entityId.match(/_(\d+)$/);
-            return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+            const tail = this._ownTail(entityId, domain) || "";
+            const m = tail.match(/^_(\d+)$/);
+            return m ? Number(m[1]) : 0;
           };
-          numbered.sort((a, b) => order(a) - order(b));
-          if (numbered[index]) found = numbered[index];
+          /* Read one numeric attribute of a candidate, or `null`. The discovery
+             payloads carry `min`/`max`, and they may arrive as strings. */
+          const attrNum = (entityId, name) => {
+            const state = hass.states[entityId];
+            const raw = state && state.attributes ? state.attributes[name] : null;
+            if (raw == null) return null;
+            const n = Number(raw);
+            return Number.isFinite(n) ? n : null;
+          };
+          const lowBound = (entityId) => {
+            const lo = attrNum(entityId, "min");
+            return lo == null ? Number.POSITIVE_INFINITY : lo;
+          };
+          /* Sort by the entity's own lower bound, **not** by the `_N` suffix.
+             Which number got `_2` depends on the order HA happened to create
+             them in, and that order differs per device: MSA-280020241230 came
+             out as base = output_power / `_2` = power_ctrl, the exact opposite
+             of what this fallback assumed, so `output_power` resolved to the
+             power_ctrl entity - `unknown`, hence a slider with no value - and
+             `power_ctrl` to output_power.  The lower bound does not lie:
+             `power_ctrl` is signed (min -1000 on 1230, -7500 on 1075) while
+             `output_power` and `phase_output_power` start at a positive floor
+             (100).  A missing min sorts last, and the suffix stays as the
+             secondary key so the result is still deterministic. */
+          numbered.sort((a, b) => (lowBound(a) - lowBound(b)) || (order(a) - order(b)));
+          /* Before trusting a position, try to recognise the entity by what it
+             advertises - a signed range can only be `power_ctrl`, and among the
+             positive ones the per-phase limit has the widest ceiling.  Both
+             checks need an unambiguous winner, so a device with a single
+             candidate simply keeps the sorted order. */
+          const positive = numbered.filter((id) => {
+            const lo = lowBound(id);
+            return lo !== Number.POSITIVE_INFINITY && lo >= 0;
+          });
+          const signed = numbered.filter((id) => {
+            const lo = lowBound(id);
+            return lo !== Number.POSITIVE_INFINITY && lo < 0;
+          });
+          let byMeaning = null;
+          if (key === "power_ctrl" && signed.length === 1) {
+            byMeaning = signed[0];
+          } else if (key === "phase_output_power" && positive.length > 1) {
+            const widest = positive.reduce((best, id) =>
+              ((attrNum(id, "max") || 0) > (attrNum(best, "max") || 0) ? id : best));
+            const tops = positive.map((id) => attrNum(id, "max") || 0);
+            if ((attrNum(widest, "max") || 0) > Math.min(...tops)) byMeaning = widest;
+          } else if (key === "output_power" && positive.length > 1) {
+            const narrowest = positive.reduce((best, id) =>
+              ((attrNum(id, "max") || 0) < (attrNum(best, "max") || 0) ? id : best));
+            const tops = positive.map((id) => attrNum(id, "max") || 0);
+            if ((attrNum(narrowest, "max") || 0) < Math.max(...tops)) byMeaning = narrowest;
+          }
+          if (byMeaning) found = byMeaning;
+          else if (numbered[index]) found = numbered[index];
         }
       }
 
@@ -2686,20 +2847,18 @@ function _hmControlRegister() {
       // pick would display (and send) a different setting's value.
       const hints = (RESOLVE_HINTS[domain] || {})[key];
       if (!found && hints) {
-        const prefix = `${domain}.${slug(this._dev())}`;
         const candidates = Object.keys(hass.states)
-          .filter((entityId) => entityId.startsWith(prefix));
+          .filter((entityId) => this._isOwn(entityId, domain));
         for (const hint of hints) {
           const hit = candidates.find((entityId) =>
-            norm(entityId.slice(prefix.length + 1)).includes(norm(hint)));
+            norm(this._ownTail(entityId, domain)).includes(norm(hint)));
           if (hit) { found = hit; break; }
         }
       }
 
       if (!found && !strict && SINGLE_ENTITY_DOMAINS.includes(domain)) {
-        const prefix = `${domain}.${slug(this._dev())}`;
         const candidates = Object.keys(hass.states)
-          .filter((entityId) => entityId.startsWith(prefix));
+          .filter((entityId) => this._isOwn(entityId, domain));
         if (candidates.length === 1) found = candidates[0];
       }
 
@@ -2834,6 +2993,11 @@ function _hmControlRegister() {
      * worse than briefly offering a control the unit then turns out not to own.
      */
     _role() {
+      /* The backend's role comes from the coordinator's retained state event, so
+         it is still there while the sensor entity is `unavailable`.  Prefer it
+         over the entity so role-based gating keeps working during a quiet
+         period; the entity is only the fallback. */
+      if (this._caps && this._caps.role) return String(this._caps.role);
       const state = this._state("device_role", "sensor");
       return state ? String(state.state) : "";
     }
@@ -3547,9 +3711,64 @@ function _hmControlRegister() {
       return this._switchView().on;
     }
 
+    async _fetchEmsStatus() {
+      if (!this._hass || typeof this._hass.callWS !== "function") return null;
+      const dev = this._dev();
+      if (!dev) return null;
+      try {
+        return await this._hass.callWS({
+          type: "hoymiles/ems_mode/status",
+          dev_id: dev,
+        });
+      } catch (err) {
+        return null;
+      }
+    }
+
+    async _waitEmsAck(mode, baseSeq, timeoutMs = EMS_ACK_TIMEOUT_MS) {
+      const started = this._now();
+      while (this._now() - started < timeoutMs) {
+        const status = await this._fetchEmsStatus();
+        if (status) {
+          const seq = Number(status.seq || 0);
+          const state = String(status.state || "");
+          if (seq > baseSeq && status.mode === mode
+            && state !== "pending" && state !== "idle") {
+            if (state === "ok") return { ...status, ok: true };
+            return {
+              ...status,
+              ok: false,
+              timeout: state === "timeout" || Boolean(status.timeout),
+            };
+          }
+        }
+        const remaining = timeoutMs - (this._now() - started);
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
+      }
+      return { ok: false, timeout: true, mode, err_msg: "" };
+    }
+
+    _emsAckErrorText(result) {
+      const status = result && result.status != null ? String(result.status) : "?";
+      const detail = String((result && result.err_msg) || "").trim()
+        || this._t("no error message from device", "设备未提供错误信息");
+      return this._t(
+        `The device rejected the mode change (status ${status}): ${detail}. The mode was restored to the previous one.`,
+        `设备拒绝切换模式（status ${status}）：${detail}。模式已恢复为原模式。`,
+      );
+    }
+
     _setEmsMode(mode) {
+      if (!this._modeAvailable(mode)) {
+        this._showToast(this._t(
+          "The device has not announced this mode for its current profile.",
+          "设备尚未在当前配置中上报该模式所需的主题，无法切换。",
+        ), true);
+        return;
+      }
       if (mode === this._emsMode()) return; // already there
-      this._optimistic.ems_mode = mode;
+      const previous = this._emsMode();
       /* `mqtt_ctrl` is a lease, not a switch (protocol §14): the firmware only
          keeps the mode while a `power_ctrl` setpoint keeps arriving, and without
          one the mode can sit unapplied for minutes - measured on a 4020 X, the
@@ -3565,107 +3784,166 @@ function _hmControlRegister() {
           "Send the first setpoint (0 W)", "下发首个设定值（0 W）",
         ));
       }
+      const waitStep = steps.length;
+      steps.push(this._t(
+        `Wait for the device acknowledgement (max ${EMS_ACK_TIMEOUT_MS / 1000} s)`,
+        `等待设备应答（最多 ${EMS_ACK_TIMEOUT_MS / 1000} 秒）`,
+      ));
 
       this._runAction({
         title: this._t("EMS mode", "EMS 模式"),
         steps,
+        limitMs: 20000,
         run: async () => {
+          const before = await this._fetchEmsStatus();
+          const baseSeq = before && Number.isFinite(Number(before.seq))
+            ? Number(before.seq)
+            : 0;
           this._busySet(0, "active");
-          await this._publishRaw(this._topic("select/<dev_id>/ems_mode/command"), mode);
-          this._busySet(0, "done");
-          /* From here the card owns the display: the requested mode stays
-             highlighted until the unit confirms it, so a slow switch does not
-             look like a rejected command. */
-          this._emsPending = { mode, at: this._now() };
+          this._optimistic.ems_mode = mode;
+          this._emsPending = {
+            mode, previous, at: this._now(), seq: baseSeq,
+          };
+          try {
+            await this._publishRaw(this._topic("select/<dev_id>/ems_mode/command"), mode);
+            this._busySet(0, "done");
+          } catch (err) {
+            this._emsPending = null;
+            this._optimistic.ems_mode = "";
+            this.requestUpdate();
+            throw err;
+          }
 
           let seed = 0;
           if (lease) {
-            this._busySet(1, "active");
-            const bounds = this._bounds("power_ctrl", -1000, 1000);
-            /* Keep whatever the user already typed; otherwise start from 0 W -
-               "neither charge nor discharge" - and show it in the row, so the
-               next step is obvious. */
-            seed = this._powerCtrl === ""
-              ? 0
-              : this._clamp(num(this._powerCtrl), bounds.lo, bounds.hi);
-            this._powerCtrl = String(seed);
-            await this._publishRaw(
-              this._topic("number/<dev_id>/power_ctrl/set"), String(seed),
-            );
-            this._busySet(1, "done");
+            try {
+              this._busySet(1, "active");
+              const bounds = this._bounds("power_ctrl", -1000, 1000);
+              /* Keep whatever the user already typed; otherwise start from 0 W -
+                 "neither charge nor discharge" - and show it in the row, so the
+                 next step is obvious. */
+              seed = this._powerCtrl === ""
+                ? 0
+                : this._clamp(num(this._powerCtrl), bounds.lo, bounds.hi);
+              this._powerCtrl = String(seed);
+              await this._publishRaw(
+                this._topic("number/<dev_id>/power_ctrl/set"), String(seed),
+              );
+              this._busySet(1, "done");
+            } catch (err) {
+              this._emsPending = null;
+              this._optimistic.ems_mode = "";
+              this.requestUpdate();
+              throw err;
+            }
           }
 
+          this._busySet(waitStep, "active");
+          this.requestUpdate();
+          const result = await this._waitEmsAck(mode, baseSeq, EMS_ACK_TIMEOUT_MS + 2000);
+          if (!result.ok && !result.timeout) {
+            /* Explicit device error: restore the previously confirmed mode.
+               Pending is cleared, no rollback command is sent, and the select
+               state was never moved by the backend. */
+            this._emsPending = null;
+            this._optimistic.ems_mode = "";
+            this.requestUpdate();
+            throw new Error(this._emsAckErrorText(result));
+          }
+          const timedOut = Boolean(result.timeout);
+          /* The backend commits the mode before answering "ok", and on timeout
+             keeps the requested mode too; give the select entity a moment to
+             show it, then drop the optimistic marker. */
+          await this._waitFor(() => {
+            const state = this._state("ems_mode", "select");
+            return Boolean(state) && String(state.state) === mode;
+          }, 2500);
+          this._busySet(waitStep, "done");
+          this._emsPending = null;
+          this._optimistic.ems_mode = "";
+          this.requestUpdate();
+          if (timedOut) {
+            this._busyDone(this._t(
+              `No acknowledgement within ${EMS_ACK_TIMEOUT_MS / 1000} s. The selected mode (${mode}) was kept; check the device state later.`,
+              `设备在 ${EMS_ACK_TIMEOUT_MS / 1000} 秒内没有应答，已保留所选模式（${mode}），请稍后确认设备状态。`,
+            ), 5000);
+            return;
+          }
           this._busyDone(lease
             ? this._t(
-              `Sent: mode mqtt_ctrl and a ${seed} W setpoint. Change the target `
+              `Accepted: mode mqtt_ctrl and a ${seed} W setpoint. Change the target `
               + "below and press Send - keep the timer on, or the unit goes back "
               + "to its own control about a minute after the last setpoint.",
-              `已下发 mqtt_ctrl 与 ${seed} W 设定值。请修改下方目标功率后点「下发」，`
+              `设备已确认接受 mqtt_ctrl 与 ${seed} W 设定值。请修改下方目标功率后点「下发」，`
               + "并保持定时开启，否则最后一次下发约一分钟后设备恢复自行控制。",
             )
             : this._t(
-              "Sent. The unit takes the new mode on its next control cycle, "
-              + "usually within a minute.",
-              "命令已下发。设备会在下一个控制周期接受新模式，通常一分钟内生效。",
+              "The device accepted the new mode.",
+              "设备已确认接受新模式。",
             ));
         },
       });
     }
 
     /**
-     * Settle the pending EMS mode against what the device reports.
-     *
-     * Called from the `hass` setter, i.e. on every push: the state event is the
-     * only confirmation the firmware gives, and it can arrive a minute after the
-     * command. When it does, the pending marker goes away and the picker follows
-     * the device. If it never arrives, the marker expires and the picker shows
-     * the mode the unit really is in.
+     * Safety net for a pending mode marker whose action did not settle (for
+     * example the element was replaced mid-wait).  The normal path clears it
+     * as soon as the backend reports the ack result or times out.
      */
     _reconcileEmsMode() {
       const pending = this._emsPending;
       if (!pending) return;
-      const state = this._state("ems_mode", "select");
-      const live = state ? String(state.state) : "";
-      if (live === pending.mode) {
+      if (this._now() - pending.at >= EMS_ACK_TIMEOUT_MS + 5000) {
         this._emsPending = null;
         this._optimistic.ems_mode = "";
-        return;
-      }
-      if (this._now() - pending.at >= EMS_CONFIRM_TIMEOUT_MS) {
-        this._emsPending = null;
-        this._optimistic.ems_mode = "";
-        this._showToast(this._t(
-          `The device still reports ${live || "an unknown mode"} - the mode `
-          + "change was not applied.",
-          `设备仍上报 ${live || "未知模式"}，模式未切换。`,
-        ), true);
       }
     }
 
     _emsMode() {
       const pending = this._emsPending;
-      if (pending && this._now() - pending.at < EMS_CONFIRM_TIMEOUT_MS) {
-        return pending.mode;
-      }
+      if (pending) return pending.mode;
       const state = this._state("ems_mode", "select");
       return (state ? String(state.state) : null) || this._optimistic.ems_mode || "";
     }
 
+    /**
+     * True when the unit announced this mode **and** the topics its controls
+     * write to in the current profile.  See `EMS_MODE_CAPS`.
+     */
+    _modeAvailable(mode) {
+      const deps = EMS_MODE_CAPS[mode];
+      if (!deps) return false;
+      if (!this._capsOk("ems_mode")) return false;
+      /* The role table wins over whatever the option list contains: a slave
+         firmware that still publishes all five options must not get any mode
+         except `general` (in particular not `tou_plan`, which has no
+         dependency topic to give it away). */
+      const allowed = EMS_MODES_BY_ROLE[this._role()];
+      if (allowed && !allowed.includes(mode)) return false;
+      return deps.every((cap) => this._capsOk(cap));
+    }
+
     _emsOptions() {
       let options = this._attr("ems_mode", "select", "options");
-      if (!Array.isArray(options) || !options.length) {
-        options = EMS_MODES.map((m) => m.id);
-      }
-      /* V0.6.7 §7: the role decides which of the discovered options are offered.
-         The retained payload keeps the protocol's full five (so a promoted unit
-         gets its modes back without the firmware republishing), and the picker
-         narrows on top of it. */
+      /* No entity options means nothing was announced: fail closed instead of
+         offering the protocol's five from a hard-coded list. */
+      if (!Array.isArray(options) || !options.length) return [];
       const allowed = EMS_MODES_BY_ROLE[this._role()];
-      if (!allowed) return options;
-      return options.filter((id) => allowed.includes(id));
+      if (allowed) options = options.filter((id) => allowed.includes(id));
+      /* Every option needs the firmware topic behind it republished since the
+         last `attributes` message; a mode left over from an earlier profile is
+         dropped here even if the old discovery config still lists it. */
+      return options.filter((id) => this._modeAvailable(id));
     }
 
     _sendPowerCtrl() {
+      if (!this._capsOk("power_ctrl")) {
+        this._showToast(this._t(
+          "The device has not announced power control for its current profile.",
+          "设备尚未在当前配置中上报功率控制，无法下发。",
+        ), true);
+        return;
+      }
       /* `_repeatValue` rather than `Number(...)`: an empty box parses to 0, and
          publishing 0 W because the field was blank is not what anyone means. */
       const value = this._repeatValue();
@@ -3912,13 +4190,29 @@ function _hmControlRegister() {
       if (on === (this._repeatOn === true)) return true;
 
       if (on) {
+        if (!this._capsOk("power_ctrl")) {
+          this._showToast(this._t(
+            "The device has not announced power control for its current profile.",
+            "设备尚未在当前配置中上报功率控制，无法定时下发。",
+          ), true);
+          return false;
+        }
         this._repeatOn = true;
         this.requestUpdate();
         const state = this._repeatState;
-        if (state && state.value !== null) {
+        /* The setpoint to arm with: the one the server already repeats, or - when
+           nothing is running - the one the box shows. The second case is "send,
+           then turn the timer on", which used to arm nothing at all and let the
+           value die about a minute after it was sent. */
+        const draft = Number(this._powerCtrl);
+        const value = state && state.value !== null
+          ? state.value
+          : (this._powerCtrl !== "" && Number.isFinite(draft)
+            ? Math.round(draft * 10) / 10 : null);
+        if (value !== null) {
           try {
             await this._callService("set_power_ctrl", {
-              value: state.value,
+              value,
               interval: this._repeatInterval(),
             });
           } catch (err) {
@@ -4100,6 +4394,7 @@ function _hmControlRegister() {
         nextIn: Number.isFinite(nextIn) ? Math.max(0, nextIn) : 0,
         at: Date.now(),
       };
+      this._seedLeaseDrafts(kind, this._leaseStates[kind].payload);
       /* The draft is only seeded when it is still empty: overwriting it on every
          poll would wipe what the user is typing. */
       if (!this._leaseEvery) this._leaseEvery = {};
@@ -4109,6 +4404,40 @@ function _hmControlRegister() {
       if (!this._leaseOn) this._leaseOn = {};
       this._leaseOn[kind] = true;
       this._scheduleLeaseSync(kind, this._leaseStates[kind].nextIn + 1);
+    }
+
+    /**
+     * Put the values Home Assistant is repeating into the boxes.
+     *
+     * The firmware does **not** echo `fine_ctrl` back into its state (measured:
+     * with the repeat driving `grid_p = -150` / `pv_power = 1200`, the entities
+     * still read their defaults).  The number entities are therefore useless as
+     * "what is in force", and after a page reload or a mode switch the rows
+     * showed defaults while the unit was happily running the configuration - the
+     * "everything is off again" half of the report.
+     *
+     * The repeat's own payload is the truth, so it seeds the drafts.  Once per
+     * kind and session only: a later poll must not overwrite what the user has
+     * typed since.
+     */
+    _seedLeaseDrafts(kind, payload) {
+      if (!this._leaseSeeded) this._leaseSeeded = {};
+      if (this._leaseSeeded[kind]) return;
+      if (!payload || typeof payload !== "object") return;
+      this._leaseSeeded[kind] = true;
+      const put = (draftField, value, decimals) => {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return;
+        this[draftField] = String(decimals ? this._round(n, decimals) : Math.round(n));
+      };
+      if (kind === "fine_ctrl") {
+        if (payload.grid_p !== undefined) put("_gridP", payload.grid_p, 1);
+        if (payload.pv_power !== undefined) put("_pvPower", payload.pv_power, 0);
+      } else if (kind === "meter_ctrl") {
+        if (payload.power !== undefined) put("_meterP", payload.power, 1);
+        if (payload.eng_out !== undefined) put("_meterOut", payload.eng_out, 0);
+        if (payload.eng_in !== undefined) put("_meterIn", payload.eng_in, 0);
+      }
     }
 
     _scheduleLeaseSync(kind, seconds) {
@@ -4137,6 +4466,73 @@ function _hmControlRegister() {
         clearTimeout(this._leaseTimers[kind]);
         this._leaseTimers[kind] = null;
       }
+      /* Ask the server again the next time this block is on screen: the mode may
+         have been switched while a job ran, and one that was started here would
+         otherwise never be noticed again. */
+      if (this._leaseQueried) delete this._leaseQueried[kind];
+    }
+
+    /**
+     * The object to arm a lease with when the timer is switched on and Home
+     * Assistant is not repeating anything yet.
+     *
+     * Up to here the switch only recorded the *intent*: with no job running it
+     * waited for the next Send. That is wrong for a lease, because the value the
+     * user just sent is dropped by the device about a minute later - so the
+     * everyday sequence "send the configuration, then turn the timer on" threw
+     * that configuration away and the unit went back to regulating on its own.
+     * Arming with what the card is showing keeps exactly what was sent, and it
+     * is also how a configuration comes back after the mode was switched away
+     * and back (the drafts still hold it).
+     *
+     * Built from the same values the rows send, so the object that starts
+     * repeating is the object the user sees:
+     *
+     *   fine_ctrl   pv_power / grid_p / chg_off / dchg_off
+     *   meter_ctrl  power / eng_out / eng_in
+     *
+     * `eps_relay` is deliberately **not** included: it is a one-shot command, not
+     * a setpoint, and every repeated `open` costs another lock-out step on the
+     * firmware. Leaving it out of the repeat keeps the relay where the user put
+     * it - the lease only owns the numbers.
+     *
+     * Returns `null` when nothing is known yet (a unit that never reported the
+     * entities), so the caller keeps the old "wait for Send" behaviour instead of
+     * arming an empty object.
+     */
+    _leasePayload(kind) {
+      const fields = {};
+      /* The draft first: it is what the user just sent (or is about to), while
+         the entity only catches up once the device echoes the write - picking
+         the entity here would put the *previous* value back when the timer is
+         switched on quickly after a Send. */
+      const number = (draftField, key, wire, decimals) => {
+        if (!this._has(key, "number")) return;
+        const draft = this[draftField];
+        const raw = draft !== "" && draft != null && Number.isFinite(Number(draft))
+          ? Number(draft)
+          : this._number(key);
+        if (raw == null || !Number.isFinite(Number(raw))) return;
+        const v = Number(raw);
+        fields[wire] = decimals ? Math.round(v * 10) / 10 : Math.round(v);
+      };
+      const flag = (key, wire) => {
+        const state = this._state(key, "switch");
+        if (!state) return;
+        fields[wire] = String(state.state) === "on";
+      };
+
+      if (kind === "fine_ctrl") {
+        number("_pvPower", "pv_power_limit", "pv_power", 0);
+        number("_gridP", "fine_grid_power", "grid_p", 1);
+        flag("charge_forbid", "chg_off");
+        flag("discharge_forbid", "dchg_off");
+      } else if (kind === "meter_ctrl") {
+        number("_meterP", "meter_power", "power", 1);
+        number("_meterOut", "meter_output_energy", "eng_out", 0);
+        number("_meterIn", "meter_input_energy", "eng_in", 0);
+      }
+      return Object.keys(fields).length ? fields : null;
     }
 
     /** Restart a running lease at the interval currently in the box. */
@@ -4176,7 +4572,17 @@ function _hmControlRegister() {
         this._leaseOn[kind] = true;
         this.requestUpdate();
         const state = this._leaseStates ? this._leaseStates[kind] : null;
-        if (state && state.payload != null) await this._rearmLease(kind, state.payload);
+        if (state && state.payload != null) {
+          await this._rearmLease(kind, state.payload);
+          return true;
+        }
+        /* Nothing is repeating yet - very often because the user pressed Send
+           with the timer off and turned it on afterwards. Arm it now with what
+           the rows are showing: the value already sent dies about a minute
+           later, and a switch that says "on" while nothing is scheduled is the
+           switch lying. */
+        const payload = this._leasePayload(kind);
+        if (payload) await this._rearmLease(kind, payload);
         return true;
       }
 
@@ -4918,10 +5324,18 @@ function _hmControlRegister() {
          The one exception is a unit that *reports* a system level mode while
          only being able to pick `general`: the card then stays, because the
          `masterOnly` note below is the explanation for that very state. */
-      const pickable = this._emsOptions().filter((id) => id !== "general");
+      const supported = this._emsOptions();
+      /* Nothing is offered unless the unit announced it in the current
+         profile: no hard-coded five-mode fallback. */
+      if (!supported.length) return "";
+      const pickable = supported.filter((id) => id !== "general");
       if (!pickable.length && (!mode || mode === "general")) return "";
 
       const rows = [this._emsRow()];
+      /* The controls below only belong to a mode whose own topics were
+         republished in this profile; a mode the unit reports but has not
+         announced the topics for draws nothing rather than dead controls. */
+      const modeOk = this._modeAvailable(mode);
 
       /* The picker only offers the modes §7 allows for this role, so the three
          system level ones cannot normally be selected on a slave.  A unit can
@@ -4940,51 +5354,61 @@ function _hmControlRegister() {
           "该模式属于系统级控制，请在主机上设置：本机为从机，没有对应的控制项。",
         )}</div>`);
       } else if (mode === "mqtt_ctrl") {
-        if (this._config.show_power_ctrl !== false) {
+        if (modeOk && this._config.show_power_ctrl !== false
+          && this._has("power_ctrl")) {
           rows.push(html`<div class="sep"></div>`);
           rows.push(this._powerCtrlRow());
         }
       } else if (mode === "tou_plan") {
-        rows.push(html`<div class="sep"></div>`);
-        /* The plan itself, in the same card. `embedded: true` strips the
-           editor's own card chrome, title and heading - all of them are already
-           on this card. Read / Send belong to the plan and are rendered by the
-           editor itself, directly above the week plan. */
-        rows.push(html`
-          <div class="tou-host"><hoymiles-tou-editor></hoymiles-tou-editor></div>`);
-      } else if (mode === "fine_ctrl") {
-        /* §42: the fine control block. Every row writes only its own field into
-           the shared object, which the document allows. */
-        rows.push(html`<div class="sep"></div>`);
-        /* The three on/off fields first, on one line: they are what a user flips
-           while watching the power flow, and the two sliders below them are the
-           ones that need the room. */
-        rows.push(this._fineSwitchRow());
-        rows.push(this._fineGridRow());
-        /* §42 carries the PV ceiling in the same object, so it is shown here too
-           - it is a fine control field and the device ignores it in any other
-           mode. Only the 4020 X implements it, though: the AC coupled cabinets
-           have no MPPT to limit, so the row is not drawn there at all. */
-        if (this._has("pv_power_limit") && this._allowFineExtras()) {
-          rows.push(this._pvRow());
+        if (modeOk) {
+          rows.push(html`<div class="sep"></div>`);
+          /* The plan itself, in the same card. `embedded: true` strips the
+             editor's own card chrome, title and heading - all of them are
+             already on this card. Read / Send belong to the plan and are
+             rendered by the editor itself, directly above the week plan. */
+          rows.push(html`
+            <div class="tou-host"><hoymiles-tou-editor></hoymiles-tou-editor></div>`);
         }
-        /* One timer for the object, at the bottom where it reads as "all of the
-           above", matching the power row's strip. */
-        rows.push(this._fineLeaseRow());
+      } else if (mode === "fine_ctrl") {
+        /* Without a fresh `fine_ctrl/meta` the unit reported this mode but did
+           not announce the controls in the current profile: draw none of them. */
+        if (modeOk) {
+          /* §42: the fine control block. Every row writes only its own field
+             into the shared object, which the document allows. */
+          rows.push(html`<div class="sep"></div>`);
+          /* The three on/off fields first, on one line: they are what a user
+             flips while watching the power flow, and the two sliders below them
+             are the ones that need the room. */
+          rows.push(this._fineSwitchRow());
+          rows.push(this._fineGridRow());
+          /* §42 carries the PV ceiling in the same object, so it is shown here
+             too - it is a fine control field and the device ignores it in any
+             other mode. Only the 4020 X implements it, though: the AC coupled
+             cabinets have no MPPT to limit, so the row is not drawn there at
+             all. */
+          if (this._has("pv_power_limit") && this._allowFineExtras()) {
+            rows.push(this._pvRow());
+          }
+          /* One timer for the object, at the bottom where it reads as "all of
+             the above", matching the power row's strip. */
+          rows.push(this._fineLeaseRow());
+        }
       } else if (mode === "meter_ctrl") {
-        rows.push(html`<div class="sep"></div>`);
-        /* The two cumulative readings come FIRST: they are the two numbers a
-           real meter shows, and they are set together, so they share one line
-           above the setpoint rather than sitting under it (V0.6.5 §11). */
-        rows.push(this._meterEnergyRow());
-        rows.push(this._meterRow());
-        /* Proof that something outside is driving the meter: how many writes were
-           accepted since the mode was entered, plus the newest one. Repeats of
-           that same object deliberately do not move the counter. */
-        rows.push(this._meterRxRow());
-        /* The point of a virtual meter is that something *else* drives it, and
-           that something cannot use the WebSocket API - see `http_api.py`. */
-        rows.push(this._meterHttpBlock());
+        if (modeOk) {
+          rows.push(html`<div class="sep"></div>`);
+          /* The two cumulative readings come FIRST: they are the two numbers a
+             real meter shows, and they are set together, so they share one line
+             above the setpoint rather than sitting under it (V0.6.5 §11). */
+          rows.push(this._meterEnergyRow());
+          rows.push(this._meterRow());
+          /* Proof that something outside is driving the meter: how many writes
+             were accepted since the mode was entered, plus the newest one.
+             Repeats of that same object deliberately do not move the counter. */
+          rows.push(this._meterRxRow());
+          /* The point of a virtual meter is that something *else* drives it,
+             and that something cannot use the WebSocket API - see `http_api.py`. */
+          rows.push(this._meterHttpBlock());
+        }
       } else {
         rows.push(html`<div class="sep"></div>`);
         /* One sentence for every role, and it never names a mode - but the
@@ -5029,23 +5453,24 @@ function _hmControlRegister() {
     }
 
     /**
-     * May this card be drawn?
+     * May a control requiring any of `names` be drawn?
      *
      * `names` are capability names as the device reports them (the discovery
      * object name, or the ``meta`` group name).  **Any** one of them is enough:
      * the cut-off card, for instance, is useful with either limit alone.
      *
-     * `this._caps === null` means "the backend has not said" - an older backend,
-     * or a unit that has never published its ``attributes`` topic - and answers
-     * `yes` on purpose, so a page never goes blank because a message is missing.
+     * Fail closed: before the backend has answered, or when it cannot name the
+     * device, nothing is confirmed and nothing is drawn.  An empty key set
+     * (the unit announced a new profile and has not republished anything yet)
+     * hides everything as well - the page must never fall back to the full
+     * protocol list or to entities created by an earlier profile.
      *
-     * This is deliberately a **card** level test and nothing finer.  Gating
-     * single rows inside a card was tried and reverted: §32 groups several
-     * fields into one object, and hiding one row of a group reads as "the group
-     * is broken", not as "this unit has no such field".
+     * Capabilities are tracked per control group.  The EMS mode picker also
+     * checks the topic each mode depends on through `_modeAvailable`, and the
+     * power controls card checks every row through `_announced`.
      */
     _capsOk(...names) {
-      if (!this._caps) return true;
+      if (!this._capsLoaded || !this._caps) return false;
       return names.some((name) => this._caps.keys.has(name));
     }
 
@@ -5076,33 +5501,63 @@ function _hmControlRegister() {
         });
         if (!this.isConnected) return;
         const keys = Array.isArray(out && out.caps) ? out.caps : null;
-        /* `caps_ready` is the unit having described itself at least once. Before
-           that the list means "not known", never "nothing there" - and an empty
-           list *after* that is the real state the page has to show: the unit
-           announced a new profile and has not republished anything yet. */
-        const ready = !!out && out.known === true && out.caps_ready === true
-          && keys !== null;
+        const known = !!out && out.known === true && keys !== null;
         const epoch = Number(out && out.caps_epoch) || 0;
-        this._caps = ready ? { epoch, keys: new Set(keys) } : null;
+        const profile = Number(out && out.caps_profile) || 0;
+        const ready = !!out && out.caps_ready === true;
+        const role = out && typeof out.role === "string" ? out.role : "";
+        this._capsLoaded = true;
+        this._caps = known
+          ? { epoch, keys: new Set(keys), ready, profile, role }
+          : null;
         /* The last picker positions the unit reported, carried by the same
            answer.  They are the fallback the mode pickers use when the select
            entity has gone `unavailable` - see `_heatMode` / `_fanMode`.  Kept
            apart from the caps signature so a mode change redraws on its own. */
-        const modeSig = (out && out.heat_mode) + "|" + (out && out.fan_mode);
+        const modeSig = role + "|" + (out && out.heat_mode) + "|" + (out && out.fan_mode);
         this._lastModes = {
           heat: (out && out.heat_mode) || "",
           fan: (out && out.fan_mode) || "",
         };
         const sig = this._caps
-          ? epoch + ":" + Array.from(this._caps.keys).sort().join(",")
+          ? `${epoch}:${profile}:${ready}:`
+            + Array.from(this._caps.keys).sort().join(",")
           : "";
         if (sig !== this._capsSig || modeSig !== this._lastModesSig) {
+          /* A live `attributes` message (the profile counter moved) makes every
+             page of the old profile stale.  A commanded mode waiting for
+             confirmation belongs to that old profile: drop it so the picker
+             stops rendering it as the current mode.  An ordinary fresh config
+             only bumps `caps_epoch`, which redraws the cards but leaves the
+             optimistic mode alone until the unit confirms or timeouts. */
+          if (known && this._capsProfile !== null
+            && profile !== this._capsProfile) {
+            this._emsPending = null;
+            this._optimistic.ems_mode = "";
+          }
+          if (known && this._capsRole !== null && role !== this._capsRole) {
+            /* The unit changed between single / master / slave: a mode that
+               only the previous role allowed is no longer current. */
+            this._emsPending = null;
+            this._optimistic.ems_mode = "";
+          }
+          if (known) {
+            this._capsProfile = profile;
+            this._capsRole = role;
+          }
           this._capsSig = sig;
           this._lastModesSig = modeSig;
           this.requestUpdate();
         }
       } catch (err) {
-        /* No answer: keep drawing everything. */
+        /* No answer: nothing is confirmed, so nothing may be drawn.  The next
+           poll retries as soon as the throttle allows.  Invalidate the
+           signature as well: once the same answer comes back, the normal
+           "signature changed" branch has to redraw the page. */
+        this._capsLoaded = true;
+        this._caps = null;
+        this._capsSig = null;
+        this.requestUpdate();
       } finally {
         this._capsBusy = false;
       }
@@ -5110,7 +5565,8 @@ function _hmControlRegister() {
 
     /** True when the unit announced a new profile and nothing came back yet. */
     _capsBlank() {
-      return !!this._caps && this._caps.keys.size === 0;
+      return !!this._caps && this._caps.ready === true
+        && this._caps.keys.size === 0;
     }
 
     /** True when this device publishes any fan entity (protocol §35 - §38). */
@@ -5805,6 +6261,7 @@ function _hmControlRegister() {
     }
 
     _powerCtrlRow() {
+      if (!this._capsOk("power_ctrl")) return "";
       const ready = this._emsMode() === "mqtt_ctrl";
       const { lo, hi } = this._bounds("power_ctrl", -1000, 1000);
       const nextIn = this._repeatNextIn();
@@ -6699,6 +7156,7 @@ function _hmControlRegister() {
           en: "Charge Forbidden",
           zh: "禁止充电",
           key: "charge_forbid",
+          wire: "chg_off",
           subEn: "on = charging refused",
           subZh: "开启 = 禁止充电",
           write: (on) => this._writeFine("chg_off", on, "Charge Forbidden", "禁止充电"),
@@ -6710,6 +7168,7 @@ function _hmControlRegister() {
           en: "Discharge Forbidden",
           zh: "禁止放电",
           key: "discharge_forbid",
+          wire: "dchg_off",
           subEn: "on = discharging refused",
           subZh: "开启 = 禁止放电",
           write: (on) => this._writeFine("dchg_off", on, "Discharge Forbidden", "禁止放电"),
@@ -6749,10 +7208,23 @@ function _hmControlRegister() {
       });
     }
 
-    /** One tile of the §42 switch row: icon, name, rule and the switch. */
-    _fineSwitchTile({ icon, en, zh, key, subEn, subZh, write, guard }) {
+    /** One tile of the §42 switch row: icon, name, rule and the switch.
+     *
+     * `wire` is the field name inside the fine control object. When Home
+     * Assistant is repeating that object, its payload - not the entity - is what
+     * the device is being told, because the firmware does not echo `fine_ctrl`
+     * back into its state. Without this the tile showed "off" while the repeat
+     * was driving `chg_off: true`.
+     */
+    _fineSwitchTile({ icon, en, zh, key, wire, subEn, subZh, write, guard }) {
       const state = this._state(key, "switch");
-      const on = !!state && String(state.state) === "on";
+      const lease = this._leaseStates ? this._leaseStates.fine_ctrl : null;
+      const payload = lease && lease.payload && typeof lease.payload === "object"
+        ? lease.payload : null;
+      const repeated = payload && wire ? payload[wire] : undefined;
+      const on = typeof repeated === "boolean"
+        ? repeated
+        : (!!state && String(state.state) === "on");
       return html`
         <div class="fst">
           <span class="fic">${this._icon(icon, 20)}</span>
@@ -7073,6 +7545,20 @@ function _hmControlRegister() {
                 @click=${() => this._copyCurl()}>${this._t("Copy curl", "复制 curl")}</button>
             </div>
             <pre @click=${this._selectAll}>${info.example_curl}</pre>
+            ${info.example_query
+              ? html`
+                <div class="vm-row">
+                  <span class="vm-sub" style="margin:0">${this._t(
+                    "The same call in any shell - Windows PowerShell and cmd.exe "
+                    + "mangle the quotes in the line above",
+                    "同一调用的通用写法 —— 上面那条命令里的引号会被 Windows 的 "
+                    + "PowerShell / cmd.exe 吃掉",
+                  )}</span>
+                  <button class="btn small"
+                    @click=${() => this._copyQuery()}>${this._t("Copy", "复制")}</button>
+                </div>
+                <pre @click=${this._selectAll}>${info.example_query}</pre>`
+              : ""}
           </div>
         </details>`;
     }
@@ -7188,6 +7674,17 @@ function _hmControlRegister() {
         this._t("curl command copied.", "已复制 curl 命令。"),
       );
       if (!done) this._showToast(info.example_curl, true);
+    }
+
+    /** The quote-free variant, so the message can name what was copied. */
+    async _copyQuery() {
+      const info = this._vmInfo;
+      if (!info || !info.example_query) return;
+      const done = await this._copyText(
+        info.example_query,
+        this._t("Command copied.", "已复制命令。"),
+      );
+      if (!done) this._showToast(info.example_query, true);
     }
 
     async _rotateVm() {

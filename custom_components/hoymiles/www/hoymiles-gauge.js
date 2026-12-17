@@ -620,6 +620,47 @@ function _hmGaugeRegister() {
       return clamp((numerator - Math.abs(subtract)) / denominator, 0, 1);
     }
 
+    /**
+     * Is there a percentage worth drawing at all?
+     *
+     * A unit **without a grid meter** has no self-consumption rate: the vendor's
+     * rule divides by what the meter saw, so the integration deliberately leaves
+     * `self_rate_pct` off the entity (`sensor.py`, `self_consumption`). The arc
+     * then sat there printing "—" for ever, next to its own caption - which
+     * reads as "this card is broken" rather than "this unit has no meter".
+     * Dropping the whole indicator - arc, percentage *and* the caption, which
+     * lives inside the same `<svg>` - is the honest rendering: the card says
+     * nothing at all about a quantity it cannot know.
+     *
+     * The flag has three states and they are not interchangeable, so the last
+     * definitive answer is remembered:
+     *
+     * * `false` - no meter. Hide the indicator (this is the case above).
+     * * `true` - there is one; the rate may simply not be computed yet (no PV
+     *   production so far today, or the seconds after a restart), so the arc
+     *   stays and prints "—" until the number lands.
+     * * not reported (entity `unavailable`, device offline, a `percent_entity`
+     *   that is not an energy-flow sensor at all) - keep whatever was decided
+     *   before, defaulting to showing it, so a unit with a meter does not lose
+     *   its arc every time it goes offline.
+     *
+     * Gauges configured with `percent_numerator` instead have no such flag and
+     * keep their arc.
+     */
+    _showsPercent() {
+      const config = this._config || {};
+      if (config.show_arc === false) return false;
+      if (!config.percent_numerator && !config.percent_entity) return true;
+      if (config.percent_entity) {
+        const state = this._hass && this._hass.states
+          ? this._hass.states[config.percent_entity]
+          : null;
+        const flag = state && state.attributes ? state.attributes.has_meter : null;
+        if (typeof flag === "boolean") this._hasMeter = flag;
+      }
+      return this._hasMeter !== false;
+    }
+
     /* ----------------------------- rendering ----------------------------- */
 
     render() {
@@ -643,8 +684,10 @@ function _hmGaugeRegister() {
       const shown = this._display(value);
       // `show_arc: false` drops the whole indicator: no arch, no percentage, no
       // empty space where they used to be.  Checked against `false` so an absent
-      // option keeps the arch.
-      const dial = this._config.show_arc === false ? "" : this._arc(frac, dialHasValue);
+      // option keeps the arch.  `_showsPercent` adds the second reason to drop
+      // it: a ratio whose unit has no meter to measure it, which would otherwise
+      // stand there printing "—" for ever.
+      const dial = this._showsPercent() ? this._arc(frac, dialHasValue) : "";
 
       return html`
         <ha-card>

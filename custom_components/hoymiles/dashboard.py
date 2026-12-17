@@ -1,9 +1,9 @@
 """Auto generated Lovelace dashboard for a Hoymiles micro storage device.
 
 One device publishes roughly 80 entities, which is far too many to lay out by
-hand.  This module builds a three view dashboard - System, Device and Control -
-out of the cards that ship with the integration, and installs it as a regular
-*storage* dashboard so the user can keep editing it afterwards.
+hand.  This module builds a four view dashboard - System, Device, Control and
+Diagnostics - out of the cards that ship with the integration, and installs it
+as a regular *storage* dashboard so the user can keep editing it afterwards.
 
 The generated layout is a **template**: every device gets the same views and the
 same cards, and only the entity ids differ.  A dashboard is a snapshot, though -
@@ -42,6 +42,7 @@ _LOGGER = logging.getLogger(__name__)
 VIEW_ICON_SYSTEM = "mdi:home-analytics"
 VIEW_ICON_DEVICE = "mdi:home-battery"
 VIEW_ICON_CONTROL = "mdi:tune"
+VIEW_ICON_DIAGNOSTICS = "mdi:stethoscope"
 
 # Path of the view that only a device with system-level readings of its own may
 # keep.  See `async_set_system_view`.
@@ -108,7 +109,10 @@ SHOW_SANKEY = True
 #     LAS-280024180389, where one bucket held min -192 W / max +1103 W but a
 #     mean of 484 W).  Reading §44 / §45 puts about one sample per bucket.  The
 #     1 s entities keep feeding the live cards.
-TEMPLATE_VERSION = 23
+# 24: a Diagnostics view is added next to Control.  It holds the bounded MQTT
+#     log, plain-language device status / feature check, recent controls and
+#     export actions, all supplied by the integration's diagnostics recorder.
+TEMPLATE_VERSION = 24
 
 # Return values of ``async_create_device_dashboard``.
 RESULT_CREATED = "created"
@@ -274,6 +278,66 @@ def _real_entity(
     return _entity_id(dev_id, suffix)
 
 
+def log_entity_rename(hass: HomeAssistant, dev_id: str) -> None:
+    """One debug line when the device's entities are not named the usual way.
+
+    Assigning a device to an area and accepting Home Assistant's "update entity
+    IDs" prompt renames every entity of that device at once and puts the area in
+    front of the object id (``sensor.msa_…_pv_power`` becomes
+    ``sensor.ke_ting_msa_…_pv_power``); a manual rename does the same to one
+    entity.  Everything here copes - the dashboard resolves through the entity
+    registry and the cards match the slug inside the id rather than a prefix -
+    but a report of "the card is empty" or "the gauge shows a dash" is far
+    easier to place when the log says up front that the device was renamed.
+
+    Debug level on purpose: a renamed device is a normal, supported state, not a
+    problem to fix.  The two consequences that *cannot* be handled in code are
+    spelled out in the same line, because they are the ones a user will
+    otherwise spend an afternoon on: long-term statistics restart at the rename,
+    and removing the device does **not** undo it - Home Assistant restores the
+    old ``entity_id`` from ``deleted_entities`` when the same ``unique_id``
+    comes back.
+    """
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        registry = er.async_get(hass)
+    except Exception:  # noqa: BLE001 - a log line is never worth a failed setup
+        return
+    if registry is None:
+        return
+
+    slug = slugify(dev_id)
+    prefixes = (f"{DOMAIN}_{dev_id}_", f"{dev_id}_")
+    total = 0
+    renamed = 0
+    for entry in registry.entities.values():
+        unique_id = getattr(entry, "unique_id", "") or ""
+        if not unique_id.startswith(prefixes):
+            continue
+        entity_id = getattr(entry, "entity_id", "") or ""
+        body = entity_id.split(".", 1)[1] if "." in entity_id else ""
+        if not body:
+            continue
+        total += 1
+        # `<slug>_<suffix>` is what the platforms and the firmware's discovery
+        # produce; `<slug>` alone is a collapsed MQTT id and also expected.
+        if body != slug and not body.startswith(f"{slug}_"):
+            renamed += 1
+    if not total or not renamed:
+        return
+    _LOGGER.debug(
+        "%s: %s of %s entities are no longer named `%s_*` (area assignment or a "
+        "manual rename). The dashboard resolves through the entity registry and "
+        "the cards match the slug inside the id, so both keep working. Two "
+        "things cannot be fixed in code: long-term statistics of a renamed "
+        "entity start again from the moment of the rename, and removing and "
+        "re-adding the device restores the old ids from `deleted_entities` "
+        "instead of recreating them.",
+        dev_id, renamed, total, slug,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Config builder
 # ---------------------------------------------------------------------------
@@ -297,6 +361,7 @@ _VIEW_TITLES = {
     "system": {"en": "System", "zh": "系统", "de": "System"},
     "device": {"en": "Device", "zh": "设备", "de": "Ger\u00e4t"},
     "control": {"en": "Control", "zh": "控制", "de": "Steuerung"},
+    "diagnostics": {"en": "Diagnostics", "zh": "诊断", "de": "Diagnose"},
 }
 
 
@@ -1014,10 +1079,29 @@ def build_dashboard_config(
         ],
     }
 
-    # Two pages only. The diagnostics page used to hold the MQTT log, but that
-    # is a switch on the control page now, and a whole page whose single card was
-    # usually off read as an empty tab in the sidebar.
-    return {"views": [system_view, device_view, control_view]}
+    diagnostics_view = {
+        "title": _view_title("diagnostics", lang),
+        "path": "diagnostics",
+        "icon": VIEW_ICON_DIAGNOSTICS,
+        "type": "sections",
+        "max_columns": 4,
+        "show_icon_and_title": True,
+        "sections": [
+            _section(
+                {
+                    "type": "custom:hoymiles-diagnostics",
+                    "dev_id": dev_id,
+                    "subtitle": False,
+                    "grid_options": {"columns": "full"},
+                }
+            ),
+        ],
+    }
+
+    # Diagnostics is a page of its own, right next to Control.  It used to be a
+    # switch inside the control card, which meant nobody saw anything unless
+    # the page happened to be open, and nothing survived a reload.
+    return {"views": [system_view, device_view, control_view, diagnostics_view]}
 
 
 # ---------------------------------------------------------------------------
@@ -2238,5 +2322,6 @@ __all__ = [
     "dashboard_title",
     "dashboard_url_path",
     "device_dashboard_exists",
+    "log_entity_rename",
     "serial_of",
 ]

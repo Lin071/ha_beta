@@ -113,6 +113,7 @@ T_ATTRIBUTES: Final = "homeassistant/sensor/{dev_id}/attributes"
 T_EVENT_STATE: Final = "homeassistant/sensor/{dev_id}/event/state"
 
 T_EMS_MODE_CMD: Final = "homeassistant/select/{dev_id}/ems_mode/command"
+T_EMS_MODE_ACK: Final = "homeassistant/select/{dev_id}/ems_mode/ack"
 T_SWITCH_SET: Final = "homeassistant/switch/{dev_id}/set"
 T_REBOOT: Final = "homeassistant/button/{dev_id}/reboot/trigger"
 T_POWER_CTRL_SET: Final = "homeassistant/number/{dev_id}/power_ctrl/set"
@@ -421,6 +422,11 @@ AVAILABILITY_WATCHDOG_SECONDS: Final = 15
 # carry the previous mode (the topic is only pushed every 5 minutes).  Such
 # reports are ignored for this long so the select does not flip back.
 EMS_MODE_ECHO_GUARD_SECONDS: Final = 30
+
+# Protocol V0.6.9 §9: every EMS mode command is answered on
+# ``ems_mode/ack``.  Status 0 (or no answer within this window) keeps the
+# requested mode; an explicit non-zero status reverts to the previous one.
+EMS_MODE_ACK_TIMEOUT_SECONDS: Final = 10
 
 # One minute without a per-second ``quick/state`` frame means the device is not
 # talking to the broker any more.

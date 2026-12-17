@@ -38,3 +38,19 @@ jobs:
 
       - name: hassfest validation
         uses: home-assistant/actions/hassfest@master
+
+  # The dashboard template has to ask the entity registry for an entity id, not
+  # derive it from the serial: assigning a device to an area renames all of its
+  # entities (`sensor.msa_…` -> `sensor.ke_ting_msa_…`) and every derived id then
+  # points at something that no longer exists - dashboards showing dashes and
+  # empty charts while the device keeps publishing.  `_real_entity()` is the one
+  # entry point; this keeps a future edit from calling `_entity_id()` directly.
+  dashboard-entity-ids:
+    name: Dashboard entity ids
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: No derived entity ids outside _real_entity
+        run: python3 scripts/check_dashboard_entity_ids.py
