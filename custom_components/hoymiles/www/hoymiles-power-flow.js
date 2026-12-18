@@ -1871,7 +1871,15 @@ function _hmPowerFlowRegister() {
        *   load, plug   consuming   (>= 0)   junction -> node
        */
       const charging = num(d.battery) < 0;
-      const trunk = num(d.pv) + num(d.pv2) + num(d.battery); // W into the junction
+      /* Net power on the trunk between the inverter and the junction.  PV2
+         joins the bus on the junction side, so it is not part of this sum:
+         adding it made the same watts enter the junction twice and, while the
+         battery was charging from PV2, reversed the trunk so the only strong
+         input (PV2) arrived at the junction and stopped there.  PV1 and the
+         battery are the only branches on the inverter side; their sum is what
+         the trunk carries (positive = inverter -> junction, negative =
+         junction -> inverter). */
+      const trunk = num(d.pv) + num(d.battery);
 
       /* With no meter and neither optional branch, the merged node is the only
          thing on the right.  Stacking it above the junction would leave an
